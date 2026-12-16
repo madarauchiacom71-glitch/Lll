@@ -1,0 +1,3439 @@
+--[[============================================================================
+  BloxyCentral · Pet Simulator 99 – Automatisierungs-/Trade-Script (Teil A)
+  Version 1.1 · Stand 2026-12-15
+
+  AUFGABEN:
+    * Einzahlungs-/Auszahlungsassistent fuer den Bot-Account (Supabase-Anbindung)
+    * GUI mit Tabs: Trade · Inventar · Auto · RemoteSpy · Scanner · Log · Setup
+    * Virtual-Click: firesignal -> getconnections -> Maus-Fallback (mousemoveabs/mouse1click)
+    * Discovery: findet Remotes, sichtbare Buttons, Inventar-Remotes und Gems automatisch
+    * AutoPilot: READY, Anfrage annehmen, ACCEPT nach Spieler-Signal, Erfolgsdialog
+    * RemoteSpy (Namecall-Hook auf RemoteEvent/RemoteFunction)
+    * Backdoor-/Payload-Scanner (Namens- und Inhaltsmuster, rein lesend)
+    * Anti-AFK und Auto-Rejoin als getrennt abschaltbare Funktionen
+    * 3-Wege-Abgleich A (Trade-Inhalt) / B (Inventar vorher) / C (Inventar nachher)
+      -> Buchung ausschliesslich serverseitig ueber bc_tx_submit; dieses Script
+         bucht NIE selbst und entscheidet NIE allein ueber eine Gutschrift.
+
+  WICHTIG:
+    * Dieses Script enthaelt KEINEN Service-Role-Key. Es nutzt ausschliesslich
+      den oeffentlichen Publishable-Key und den Login des Bot-Accounts.
+    * Trade-/Inventar-Interna von Pet Simulator 99 sind nicht oeffentlich
+      dokumentiert. Deshalb gibt es fuer Inventar und Trade-UI mehrere
+      austauschbare Adapter (Auto-Erkennung + manuelle Assistenz). Der
+      Server-Abgleich ist davon unabhaengig und immer verbindlich.
+    * Lua-5.1-kompatibler Kern (Core) -> laeuft auch ausserhalb von Roblox
+      (gibt dann Core zurueck) und ist damit automatisiert testbar.
+
+  AUSFUEHRUNG:
+    Im Executor auf dem BOT-Account ausfuehren. Danach im Tab "Setup"
+    E-Mail/Passwort des Bot-Auth-Accounts eingeben und "Einloggen" druecken.
+============================================================================]]
+
+return (function()
+  ----------------------------------------------------------------------------
+  -- 0) KERNLOGIK (rein, ohne Roblox-APIs, Lua 5.1 / Luau kompatibel)
+  ----------------------------------------------------------------------------
+  local Core = {}
+  Core.VERSION = "1.1"
+
+  local function trim(s)
+    s = tostring(s == nil and "" or s)
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+  Core.trim = trim
+
+  local function norm(s)
+    s = tostring(s == nil and "" or s):lower()
+    s = s:gsub("%s+", " ")
+    return trim(s)
+  end
+  Core.norm = norm
+
+  function Core.keyOf(name, variant)
+    return norm(name) .. "|" .. norm(variant or "Normal")
+  end
+
+  -- Normalisiert einen Item-Eintrag aus DB, Inventar-Adapter oder manueller Eingabe
+  function Core.normalizeItem(it, idx)
+    if type(it) ~= "table" then return nil end
+    local name = it.item_name or it.ItemName or it.PetName or it.name or it.Name
+      or it.pet_name or it.DisplayName or it.displayName
+    if name == nil or trim(name) == "" then return nil end
+    local variant = it.variant or it.Variant or it.rarity or it.Rarity
+      or it.enchant or it.Enchant or "Normal"
+    local qty = tonumber(it.quantity or it.Quantity or it.count or it.Count
+      or it.amount or it.Amount or 1) or 1
+    if qty < 0 then qty = 0 end
+    return {
+      item_id = it.item_id or it.id or it.Id or it.uid or it.UID or it.ID,
+      item_name = tostring(name),
+      variant = tostring(variant),
+      item_type = it.item_type or it.ItemType or it.itemType or it.category or it.Category,
+      quantity = qty,
+      gem_value = tonumber(it.gem_value or it.GemValue or it.value or it.Value or 0) or 0,
+      _idx = idx
+    }
+  end
+
+  function Core.normalizeList(list)
+    local out = {}
+    if type(list) ~= "table" then return out end
+    for k, v in pairs(list) do
+      local it = Core.normalizeItem(v, type(k) == "number" and k or nil)
+      if it then out[#out + 1] = it end
+    end
+    table.sort(out, function(a, b)
+      local ka, kb = Core.keyOf(a.item_name, a.variant), Core.keyOf(b.item_name, b.variant)
+      if ka == kb then return tostring(a.item_id or "") < tostring(b.item_id or "") end
+      return ka < kb
+    end)
+    return out
+  end
+
+  -- Multimenge: counts["name|variant"] = Menge; labels[key] = {name, variant}
+  function Core.agg(items)
+    local counts, labels = {}, {}
+    if type(items) ~= "table" then return counts, labels end
+    for _, raw in ipairs(items) do
+      local it = Core.normalizeItem(raw)
+      if it and it.quantity > 0 then
+        local k = Core.keyOf(it.item_name, it.variant)
+        counts[k] = (counts[k] or 0) + it.quantity
+        if not labels[k] then labels[k] = { name = it.item_name, variant = it.variant } end
+      end
+    end
+    return counts, labels
+  end
+
+  function Core.equalCounts(a, b)
+    if type(a) ~= "table" or type(b) ~= "table" then return false end
+    for k, v in pairs(a) do if (b[k] or 0) ~= v then return false end end
+    for k, v in pairs(b) do if (a[k] or 0) ~= v then return false end end
+    return true
+  end
+
+  function Core.isEmpty(t)
+    if type(t) ~= "table" then return true end
+    return next(t) == nil
+  end
+
+  -- Differenz zweier Multimengen: gained = C - B (nur positive), lost = B - C
+  function Core.diff(before, after)
+    local b = Core.agg(before)
+    local a = Core.agg(after)
+    local gained, lost = {}, {}
+    for k, v in pairs(a) do
+      local bv = b[k] or 0
+      if v > bv then gained[k] = v - bv end
+    end
+    for k, v in pairs(b) do
+      local av = a[k] or 0
+      if v > av then lost[k] = v - av end
+    end
+    return { gained = gained, lost = lost }
+  end
+
+  function Core.countsToItems(counts, labels)
+    local out = {}
+    for k, v in pairs(counts or {}) do
+      if v and v > 0 then
+        local lb = (labels and labels[k]) or {}
+        local sep = k:find("|", 1, true)
+        local name = lb.name or (sep and k:sub(1, sep - 1)) or k
+        local variant = lb.variant or (sep and k:sub(sep + 1)) or "Normal"
+        out[#out + 1] = { item_name = name, variant = variant, quantity = v }
+      end
+    end
+    table.sort(out, function(x, y)
+      if x.item_name == y.item_name then return x.variant < y.variant end
+      return x.item_name < y.item_name
+    end)
+    return out
+  end
+
+  -- 3-Wege-Abgleich (identische Regeln wie public.bc_tx_submit in der DB):
+  --   deposit:    content == expected AND lost == {} AND gained == content
+  --   withdrawal: content == expected AND gained == {} AND lost == content
+  function Core.verify(kind, expectedItems, contentItems, beforeItems, afterItems)
+    local expected = Core.agg(expectedItems)
+    local content = Core.agg(contentItems)
+    local before = Core.agg(beforeItems)
+    local after = Core.agg(afterItems)
+    local d = Core.diff(beforeItems, afterItems)
+    local res = {
+      ok = false, reason = nil, kind = kind,
+      expected = expected, content = content,
+      before = before, after = after,
+      gained = d.gained, lost = d.lost
+    }
+    if not Core.equalCounts(content, expected) then
+      res.reason = "trade_content_mismatch"
+    elseif kind == "deposit" then
+      if not Core.isEmpty(d.lost) then
+        res.reason = "unexpected_bot_loss"
+      elseif not Core.equalCounts(d.gained, content) then
+        res.reason = "bot_inventory_mismatch"
+      else
+        res.ok = true
+      end
+    else
+      if not Core.isEmpty(d.gained) then
+        res.reason = "unexpected_bot_gain"
+      elseif not Core.equalCounts(d.lost, content) then
+        res.reason = "bot_inventory_mismatch"
+      else
+        res.ok = true
+      end
+    end
+    return res
+  end
+
+  -- Fallunterscheidung des Ablaufs (Event -> Aktion). "abort" ist NUR erlaubt,
+  -- wenn nachweislich kein Item den Besitzer gewechselt hat.
+  local EVENT_POLICY = {
+    completed = { action = "verify", label = "Trade erfolgreich abgeschlossen" },
+    items_missing = { action = "abort", reason = "items_missing", label = "Gegenstaende fehlen im Trade" },
+    cancelled = { action = "abort", reason = "trade_cancelled", label = "Trade abgebrochen" },
+    declined = { action = "abort", reason = "trade_declined", label = "Trade abgelehnt" },
+    mismatch = { action = "abort", reason = "trade_content_mismatch", label = "Trade-Inhalt weicht von Anfrage ab" },
+    inventory_stale = { action = "submit", reason = "inventory_not_updated", label = "Inventar nicht aktualisiert" },
+    connection_lost = { action = "resume", reason = "connection_lost", label = "Verbindung verloren" },
+    duplicate = { action = "ignore", reason = "duplicate_processing", label = "Mehrfachverarbeitung verhindert" }
+  }
+  Core.EVENT_POLICY = EVENT_POLICY
+
+  function Core.policyFor(event)
+    local p = EVENT_POLICY[tostring(event or "")]
+    if not p then return { action = "submit", reason = "unknown_event", label = "Unbekanntes Ereignis" } end
+    return p
+  end
+
+  -- 4-stelligen Trade-Code aus einer Chatnachricht lesen
+  function Core.parseCode(text)
+    if type(text) ~= "string" then return nil end
+    return text:match("%f[%d](%d%d%d%d)%f[%D]")
+  end
+
+  -- Inventar-Array aus beliebigen Tabellenstrukturen extrahieren (Auto-Erkennung)
+  function Core.findItemArrays(value)
+    local function looksLikeItem(t)
+      if type(t) ~= "table" then return false end
+      local n = t.item_name or t.ItemName or t.PetName or t.name or t.Name
+        or t.pet_name or t.DisplayName or t.displayName
+      if type(n) ~= "string" or n == "" then return false end
+      local q = t.quantity or t.Quantity or t.count or t.Count or t.amount or t.Amount or t.Committed
+      return q ~= nil
+    end
+    local best = nil
+    local seen = {}
+    local function search(v, depth)
+      if depth > 6 or type(v) ~= "table" or seen[v] then return end
+      seen[v] = true
+      local cand, others = {}, {}
+      for i = 1, #v do
+        local child = v[i]
+        if type(child) == "table" then
+          if looksLikeItem(child) then cand[#cand + 1] = child else others[#others + 1] = child end
+        end
+      end
+      for k, child in pairs(v) do
+        if type(k) ~= "number" and type(child) == "table" then others[#others + 1] = child end
+      end
+      if #cand > 0 and (best == nil or #cand > #best) then best = cand end
+      for _, child in ipairs(others) do search(child, depth + 1) end
+    end
+    search(value, 0)
+    return best
+  end
+
+  -- Nur fuer Tests ausserhalb von Roblox: Kern zurueckgeben
+  local function isRoblox()
+    if type(typeof) ~= "function" then return false end
+    local ok, res = pcall(function() return typeof(game) == "Instance" end)
+    return ok and res == true
+  end
+  if not isRoblox() then
+    return Core
+  end
+
+  ----------------------------------------------------------------------------
+  -- 1) KONFIGURATION (Standardwerte; werden aus bc_config.json ueberschrieben)
+  ----------------------------------------------------------------------------
+  local HttpService = game:GetService("HttpService")
+  local Players = game:GetService("Players")
+  local TeleportService = game:GetService("TeleportService")
+  local RunService = game:GetService("RunService")
+
+  local CONFIG_FILE = "bc_bot_config.json"
+  local SESSION_FILE = "bc_bot_session.json"
+  local STATE_FILE = "bc_bot_state.json"
+  local LOG_FILE = "bc_bot_log.txt"
+
+  local Config = {
+    Supabase = {
+      Url = "https://dtafhtluycvvisuehphd.supabase.co",
+      Key = "sb_publishable_l2SONE96HDFKPj9Dd02RgA_e7LIB_j0",
+      Email = "",
+      Password = ""
+    },
+    Bot = {
+      AutoProcess = true,
+      ProcessDeposits = true,
+      ProcessWithdrawals = true,
+      PollSeconds = 6,
+      HeartbeatSeconds = 15,
+      PlayerTimeoutSeconds = 420,
+      CodeTimeoutSeconds = 240,
+      InventoryTimeoutSeconds = 14,
+      TradeTimeoutSeconds = 900,
+      RequireCode = true,
+      MaxSubmitRetries = 4
+    },
+    Trade = {
+      Mode = "auto",                -- "auto" = automatisch (Virtual-Click), "assist" = Buttons im GUI
+      AutoReady = true,
+      AutoAccept = true,
+      AutoAcceptAfterPlayerSignal = true,
+      AutoAddItems = true,          -- Auszahlung: gewuenschte Items im Trade-Fenster markieren
+      AutoConfirmDialog = true,     -- Erfolgsdialog (OK/Close/Continue) virtuell bestaetigen
+      AcceptDelayMs = 1200,         -- Wartezeit nach Spieler-ACCEPT-Signal, bevor der Bot annimmt
+      CaptureContentFromSpy = true
+    },
+    Inventory = {
+      ReadRetries = 3,
+      AutoCaptureFromSpy = true,
+      PreferManualJson = false,
+      AllowUiScan = true            -- letzter Fallback: sichtbare "Name xN"-Labels (Naeherung)
+    },
+    Discovery = {
+      AutoScan = true,              -- Remotes/Buttons automatisch im Spiel suchen
+      ScanSeconds = 25,
+      MaxDescendants = 7000,
+      ProbeInventoryRemotes = true, -- rein lesende Get*-RemoteFunctions abfragen (max. 1x/60s je Remote)
+      ProbeIntervalSeconds = 60,
+      ProbeMaxPerCycle = 6
+    },
+    TradeUI = {
+      ReadyPatterns = { "ready", "bereit" },
+      AcceptPatterns = { "accept", "annehmen", "confirm", "bestaetigen", "bestätigen" },
+      CancelPatterns = { "decline", "ablehnen", "cancel", "abbrechen" },
+      CompletePatterns = { "completed", "success", "abgeschlossen", "erfolgreich" },
+      PlayerAcceptPatterns = { "accepted", "angenommen", "hat angenommen", "confirmed" },
+      RequestPatterns = { "request", "anfrage", "invite", "invitation", "einladung", "einladen" },
+      RequestAcceptPatterns = { "accept", "annehmen", "confirm", "join", "beitreten", "yes", "ja" },
+      DialogPatterns = { "ok", "close", "continue", "weiter", "schliessen", "schließen", "done", "fertig" }
+    },
+    RemoteSpy = { Enabled = true, MaxEntries = 160 },
+    Scanner = { MaxDescendants = 6000, IncludeBytecode = true },
+    AntiAFK = { Enabled = true, IntervalSeconds = 60 },
+    AutoRejoin = {
+      Enabled = true,
+      DelaySeconds = 8,
+      MaxAttempts = 5,
+      RequeueOnTeleport = true
+    }
+  }
+
+  local function deepMerge(dst, src)
+    if type(src) ~= "table" then return dst end
+    for k, v in pairs(src) do
+      if type(v) == "table" and type(dst[k]) == "table" then
+        deepMerge(dst[k], v)
+      elseif k ~= "Password" then
+        dst[k] = v
+      end
+    end
+    return dst
+  end
+
+  local function fileExists(name)
+    return type(isfile) == "function" and isfile(name)
+  end
+  local function readFileSafe(name)
+    if not fileExists(name) then return nil end
+    local ok, data = pcall(readfile, name)
+    if ok then return data end
+    return nil
+  end
+  local function writeFileSafe(name, data)
+    if type(writefile) ~= "function" then return false end
+    return pcall(writefile, name, data)
+  end
+  local function appendFileSafe(name, data)
+    if type(appendfile) == "function" then return pcall(appendfile, name, data) end
+    local old = readFileSafe(name) or ""
+    return writeFileSafe(name, old .. data)
+  end
+
+  local savedCfg = readFileSafe(CONFIG_FILE)
+  if savedCfg then
+    local ok, decoded = pcall(function() return HttpService:JSONDecode(savedCfg) end)
+    if ok and type(decoded) == "table" then deepMerge(Config, decoded) end
+  end
+
+  local function saveConfig()
+    local copy = {}
+    for k, v in pairs(Config) do copy[k] = v end
+    local sb = {}
+    for k, v in pairs(Config.Supabase) do
+      if k ~= "Password" then sb[k] = v end
+    end
+    copy.Supabase = sb
+    local ok, json = pcall(function() return HttpService:JSONEncode(copy) end)
+    if ok then writeFileSafe(CONFIG_FILE, json) end
+  end
+
+  local function nowSec()
+    if type(os) == "table" and type(os.time) == "function" then
+      local ok, t = pcall(os.time)
+      if ok and type(t) == "number" then return t end
+    end
+    return 0
+  end
+
+  local function monoMs()
+    if type(os) == "table" and type(os.clock) == "function" then
+      local ok, t = pcall(os.clock)
+      if ok and type(t) == "number" then return t * 1000 end
+    end
+    return 0
+  end
+
+  local function sleepSec(n)
+    if type(task) == "table" and type(task.wait) == "function" then
+      task.wait(n)
+    elseif type(wait) == "function" then
+      wait(n)
+    end
+  end
+
+  local function spawnFn(fn)
+    if type(task) == "table" and type(task.spawn) == "function" then
+      return task.spawn(fn)
+    end
+    return coroutine.resume(coroutine.create(fn))
+  end
+
+  local function nowStamp()
+    local t = nowSec()
+    if t == 0 then return string.format("[%08d]", math.floor(monoMs()) % 100000000) end
+    local ok, s = pcall(os.date, "%Y-%m-%d %H:%M:%S", t)
+    return ok and ("[" .. s .. "]") or ("[" .. tostring(t) .. "]")
+  end
+
+  local function jsonEncodeSafe(v)
+    local ok, out = pcall(function() return HttpService:JSONEncode(v) end)
+    if ok then return out end
+    return "null"
+  end
+  local function jsonDecodeSafe(s)
+    if type(s) ~= "string" or s == "" then return nil end
+    local ok, out = pcall(function() return HttpService:JSONDecode(s) end)
+    if ok then return out end
+    return nil
+  end
+
+  local function short(v, maxLen)
+    local s
+    if type(v) == "string" then
+      s = v
+    elseif type(v) == "table" then
+      s = "{...}"
+    else
+      s = tostring(v)
+    end
+    s = s:gsub("[\r\n]+", " ")
+    local lim = maxLen or 70
+    if #s > lim then s = s:sub(1, lim) .. "..." end
+    return s
+  end
+
+  local function fmtItems(items)
+    if type(items) ~= "table" or #items == 0 then return "—" end
+    local parts = {}
+    for _, it in ipairs(items) do
+      local n = Core.normalizeItem(it)
+      if n then parts[#parts + 1] = string.format("%s (%s) x%d", n.item_name, n.variant, n.quantity) end
+    end
+    return table.concat(parts, ", ")
+  end
+
+  -- Fortschritt/Sitzung robust speichern
+  local Runtime = {
+    activeTx = nil,       -- { id, kind, code, player, items, phase }
+    before = nil,         -- Inventar B der laufenden Transaktion
+    content = nil,        -- Trade-Inhalt A (falls unabhaengig erfasst)
+    lastInventory = nil,  -- zuletzt gelesenes Bot-Inventar
+    lastPhase = "idle",
+    lastError = nil,
+    running = false,
+    stop = false,
+    startedAt = nowSec()
+  }
+
+  local function persistState()
+    writeFileSafe(STATE_FILE, jsonEncodeSafe({
+      activeTx = Runtime.activeTx,
+      before = Runtime.before,
+      content = Runtime.content,
+      lastPhase = Runtime.lastPhase,
+      updatedAt = nowSec()
+    }))
+  end
+
+  local savedState = jsonDecodeSafe(readFileSafe(STATE_FILE) or "")
+  if type(savedState) == "table" then
+    Runtime.before = savedState.before
+    Runtime.content = savedState.content
+    Runtime.lastPhase = savedState.lastPhase or "idle"
+  end
+
+  ----------------------------------------------------------------------------
+  -- 2) LOGGING (GUI-Puffer + optionale Datei)
+  ----------------------------------------------------------------------------
+  local Log = { lines = {}, max = 400, listeners = {} }
+  function Log.add(msg, level)
+    local line = nowStamp() .. " " .. (level and ("[" .. level:upper() .. "] ") or "") .. tostring(msg)
+    Log.lines[#Log.lines + 1] = line
+    Runtime.lastError = (level == "error") and tostring(msg) or Runtime.lastError
+    if #Log.lines > Log.max then table.remove(Log.lines, 1) end
+    pcall(function() appendFileSafe(LOG_FILE, line .. "\n") end)
+    for _, fn in ipairs(Log.listeners) do pcall(fn, line) end
+    if level == "error" or level == "warn" then
+      pcall(function() print("[BC] " .. line) end)
+    end
+  end
+
+  ----------------------------------------------------------------------------
+  -- 3) HTTP-ADAPTER (Executor-Bibliotheken + HttpService-Fallback)
+  ----------------------------------------------------------------------------
+  local Http = {}
+
+  local function normalizeResponse(status, body)
+    local st = tonumber(status) or 0
+    return { ok = st >= 200 and st < 300, status = st, body = type(body) == "string" and body or jsonEncodeSafe(body) }
+  end
+
+  local function tryExecutorRequest(opts)
+    local attempts = {}
+    if type(request) == "function" then attempts[#attempts + 1] = function() return request(opts) end end
+    if type(syn) == "table" and type(syn.request) == "function" then attempts[#attempts + 1] = function() return syn.request(opts) end end
+    if type(http_request) == "function" then attempts[#attempts + 1] = function() return http_request(opts) end end
+    if type(fluxus) == "table" and type(fluxus.request) == "function" then attempts[#attempts + 1] = function() return fluxus.request(opts) end end
+    for _, fn in ipairs(attempts) do
+      local ok, res = pcall(fn)
+      if ok and type(res) == "table" then
+        local status = res.StatusCode or res.status_code or res.Status or res.status
+        local body = res.Body or res.body
+        if body == nil and type(res[1]) == "string" then body = res[1] end
+        if status ~= nil then return normalizeResponse(status, body) end
+      end
+    end
+    return nil
+  end
+
+  function Http.request(method, url, headers, body)
+    local opts = { Url = url, Method = method, Headers = headers or {}, Body = body }
+    local res = tryExecutorRequest(opts)
+    if res then return res end
+    local ok, r = pcall(function()
+      return HttpService:RequestAsync({
+        Url = url,
+        Method = method,
+        Headers = headers or {},
+        Body = body
+      })
+    end)
+    if ok and type(r) == "table" then
+      return normalizeResponse(r.StatusCode, r.Body)
+    end
+    return { ok = false, status = 0, body = tostring(r) }
+  end
+
+  ----------------------------------------------------------------------------
+  -- 4) SUPABASE-CLIENT + AUTH (E-Mail/Passwort, Refresh-Token)
+  ----------------------------------------------------------------------------
+  local Api = {
+    accessToken = nil,
+    refreshToken = nil,
+    expiresAt = 0,
+    userId = nil,
+    email = nil
+  }
+
+  local function saveSession()
+    writeFileSafe(SESSION_FILE, jsonEncodeSafe({
+      accessToken = Api.accessToken,
+      refreshToken = Api.refreshToken,
+      expiresAt = Api.expiresAt,
+      userId = Api.userId,
+      email = Api.email
+    }))
+  end
+
+  local savedSession = jsonDecodeSafe(readFileSafe(SESSION_FILE) or "")
+  if type(savedSession) == "table" and type(savedSession.refreshToken) == "string" then
+    Api.accessToken = savedSession.accessToken
+    Api.refreshToken = savedSession.refreshToken
+    Api.expiresAt = tonumber(savedSession.expiresAt) or 0
+    Api.userId = savedSession.userId
+    Api.email = savedSession.email
+  end
+
+  local function authHeaders()
+    return {
+      ["apikey"] = Config.Supabase.Key,
+      ["Authorization"] = "Bearer " .. tostring(Api.accessToken or Config.Supabase.Key),
+      ["Content-Type"] = "application/json",
+      ["Accept"] = "application/json"
+    }
+  end
+
+  function Api.login(email, password)
+    local url = Config.Supabase.Url .. "/auth/v1/token?grant_type=password"
+    local res = Http.request("POST", url, {
+      ["apikey"] = Config.Supabase.Key,
+      ["Content-Type"] = "application/json"
+    }, jsonEncodeSafe({ email = email, password = password }))
+    local data = jsonDecodeSafe(res.body)
+    if not res.ok or type(data) ~= "table" or not data.access_token then
+      local msg = (type(data) == "table" and (data.error_description or data.msg or data.error or data.message)) or res.body or ("HTTP " .. tostring(res.status))
+      return false, tostring(msg)
+    end
+    Api.accessToken = data.access_token
+    Api.refreshToken = data.refresh_token or Api.refreshToken
+    Api.expiresAt = nowSec() + (tonumber(data.expires_in) or 3600)
+    Api.userId = data.user and data.user.id or Api.userId
+    Api.email = email
+    saveSession()
+    return true, "Angemeldet als " .. tostring(Api.userId)
+  end
+
+  function Api.refresh()
+    if type(Api.refreshToken) ~= "string" or Api.refreshToken == "" then
+      return false, "kein_refresh_token"
+    end
+    local url = Config.Supabase.Url .. "/auth/v1/token?grant_type=refresh_token"
+    local res = Http.request("POST", url, {
+      ["apikey"] = Config.Supabase.Key,
+      ["Content-Type"] = "application/json"
+    }, jsonEncodeSafe({ refresh_token = Api.refreshToken }))
+    local data = jsonDecodeSafe(res.body)
+    if not res.ok or type(data) ~= "table" or not data.access_token then
+      return false, "refresh_failed"
+    end
+    Api.accessToken = data.access_token
+    Api.refreshToken = data.refresh_token or Api.refreshToken
+    Api.expiresAt = nowSec() + (tonumber(data.expires_in) or 3600)
+    if data.user and data.user.id then Api.userId = data.user.id end
+    saveSession()
+    return true, "ok"
+  end
+
+  function Api.ensureToken()
+    if type(Api.accessToken) ~= "string" or Api.accessToken == "" then
+      if type(Api.refreshToken) == "string" and Api.refreshToken ~= "" then
+        return (Api.refresh() == true)
+      end
+      return false
+    end
+    if Api.expiresAt > 0 and nowSec() >= (Api.expiresAt - 90) then
+      local ok = Api.refresh()
+      if ok then return true end
+    end
+    return true
+  end
+
+  function Api.ready()
+    return type(Api.userId) == "string" and Api.userId ~= "" and (Api.ensureToken() == true)
+  end
+
+  local function restCall(method, path, body, extraHeaders)
+    if not Api.ensureToken() then
+      return { ok = false, status = 401, body = "", data = nil, error = "not_authenticated" }
+    end
+    local headers = authHeaders()
+    if extraHeaders then
+      for k, v in pairs(extraHeaders) do headers[k] = v end
+    end
+    local res = Http.request(method, Config.Supabase.Url .. path, headers, body)
+    if res.status == 401 and Api.refreshToken then
+      local ok = Api.refresh()
+      if ok then
+        headers = authHeaders()
+        if extraHeaders then for k, v in pairs(extraHeaders) do headers[k] = v end end
+        res = Http.request(method, Config.Supabase.Url .. path, headers, body)
+      end
+    end
+    res.data = jsonDecodeSafe(res.body)
+    res.error = nil
+    if not res.ok then
+      local d = res.data
+      if type(d) == "table" then
+        res.error = tostring(d.message or d.error_description or d.msg or d.error or res.body)
+      else
+        res.error = tostring(res.body ~= "" and res.body or ("HTTP " .. tostring(res.status)))
+      end
+    end
+    return res
+  end
+
+  function Api.rpc(fnName, args)
+    return restCall("POST", "/rest/v1/rpc/" .. fnName, jsonEncodeSafe(args or {}), nil)
+  end
+
+  local function urlEncode(s)
+    s = tostring(s)
+    s = s:gsub("([^%w%-%_%.%~])", function(c)
+      return string.format("%%%02X", string.byte(c))
+    end)
+    return s
+  end
+  Api.urlEncode = urlEncode
+
+  function Api.select(tableName, query)
+    return restCall("GET", "/rest/v1/" .. tableName .. (query and ("?" .. query) or ""), nil, nil)
+  end
+
+  function Api.getOpenTx()
+    if not Api.ready() then return nil end
+    local q = "select=*&bot_user_id=eq." .. urlEncode(Api.userId)
+      .. "&status=in.(pending,awaiting_trade,in_review)&order=created_at.asc&limit=1"
+    local res = Api.select("transactions", q)
+    if res.ok and type(res.data) == "table" and res.data[1] then return res.data[1] end
+    return nil
+  end
+
+  function Api.getSnapshots(txId)
+    local out = {}
+    local res = Api.select("trade_snapshots", "select=snapshot_type,payload&transaction_id=eq." .. urlEncode(txId))
+    if res.ok and type(res.data) == "table" then
+      for _, row in ipairs(res.data) do
+        out[tostring(row.snapshot_type)] = row.payload
+      end
+    end
+    return out
+  end
+
+  function Api.getTx(txId)
+    local res = Api.select("transactions", "select=*&id=eq." .. urlEncode(txId) .. "&limit=1")
+    if res.ok and type(res.data) == "table" then return res.data[1] end
+    return nil
+  end
+
+  function Api.heartbeat(status, phase, err)
+    if not Api.ready() then return end
+    local msg = nil
+    if type(err) == "string" and err ~= "" then msg = err:sub(1, 400) end
+    restCall("POST", "/rest/v1/rpc/bc_bot_heartbeat", jsonEncodeSafe({
+      p_status = status or "online",
+      p_phase = phase,
+      p_error = msg
+    }), nil)
+  end
+
+  --[[ ENDE TEIL 1 ]]
+
+  ----------------------------------------------------------------------------
+  -- 5) REMOTESPY (Namecall-Hook, rein beobachtend, keine Aufrufe)
+  ----------------------------------------------------------------------------
+  local UiRef = { screenGui = nil }
+
+  local Spy = { entries = {}, enabled = Config.RemoteSpy.Enabled, installed = false, lastError = nil, onReturn = nil }
+  function Spy.add(self, method, args, n)
+    local entry = { method = method or "?", args = {}, name = "?" }
+    pcall(function() entry.name = self:GetFullName() end)
+    for i = 1, math.min(n or #args, 6) do
+      entry.args[#entry.args + 1] = short(args[i], 60)
+    end
+    local line = string.format("%s:%s(%s)", entry.name, entry.method, table.concat(entry.args, ", "))
+    Spy.entries[#Spy.entries + 1] = line
+    if #Spy.entries > (Config.RemoteSpy.MaxEntries or 160) then table.remove(Spy.entries, 1) end
+    if Spy.onLine then pcall(Spy.onLine, line) end
+  end
+
+  local function isRemoteInstance(obj)
+    local ok, res = pcall(function()
+      if typeof(obj) ~= "Instance" then return false end
+      return obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("UnreliableRemoteEvent")
+    end)
+    return ok and res == true
+  end
+  Spy.isRemoteInstance = isRemoteInstance
+
+  function Spy.install()
+    if Spy.installed then return true end
+    if type(hookmetamethod) ~= "function" then
+      Spy.lastError = "hookmetamethod nicht verfuegbar (Executor unterstuetzt es nicht)"
+      return false
+    end
+    local mt = (type(getrawmetatable) == "function" and getrawmetatable(game)) or getmetatable(game)
+    if type(mt) ~= "table" then
+      Spy.lastError = "Metatable von game nicht verfuegbar"
+      return false
+    end
+    local old
+    old = hookmetamethod(game, "__namecall", function(self, ...)
+      local method = (type(getnamecallmethod) == "function") and getnamecallmethod() or nil
+      local n = select("#", ...)
+      local args = { ... }
+      if Spy.enabled and isRemoteInstance(self) then
+        pcall(Spy.add, self, method, args, n)
+      end
+      local ret = old(self, ...)
+      if Spy.onReturn then pcall(Spy.onReturn, self, method, args, ret) end
+      return ret
+    end)
+    Spy.oldNamecall = old
+    Spy.installed = true
+    return true
+  end
+
+  function Spy.uninstall()
+    if not Spy.installed then return end
+    if type(sethook) == "function" or type(hookmetamethod) == "function" then
+      pcall(function() hookmetamethod(game, "__namecall", Spy.oldNamecall) end)
+    end
+    Spy.installed = false
+  end
+
+  ----------------------------------------------------------------------------
+  -- 6) INVENTAR-ADAPTER (mehrere Strategien + manuelle JSON-Eingabe)
+  ----------------------------------------------------------------------------
+  local Inventory = {
+    manual = nil,
+    capture = nil,
+    captureSource = nil,
+    lastSource = "—",
+    lastReadAt = 0
+  }
+
+  function Inventory.setManualFromJson(text)
+    local data = jsonDecodeSafe(text)
+    if type(data) ~= "table" then return false, "JSON konnte nicht gelesen werden" end
+    local list = Core.normalizeList(data)
+    if #list == 0 then return false, "Keine gueltigen Items gefunden (item_name, variant, quantity)" end
+    Inventory.manual = list
+    Inventory.lastSource = "manuell"
+    Inventory.lastReadAt = nowSec()
+    return true, #list .. " Items uebernommen"
+  end
+
+  function Inventory.clearManual()
+    Inventory.manual = nil
+  end
+
+  function Inventory.acceptCapture(list, source)
+    if type(list) ~= "table" then return false end
+    local items = Core.normalizeList(list)
+    if #items == 0 then return false end
+    Inventory.capture = items
+    Inventory.captureSource = source or "spy"
+    Inventory.lastReadAt = nowSec()
+    return true
+  end
+
+  function Inventory.read()
+    if Inventory.manual then return Inventory.manual, "manuell" end
+    local fn = nil
+    if type(getgenv) == "function" then
+      local ok, env = pcall(getgenv)
+      if ok and type(env) == "table" and type(env.BC_GetInventory) == "function" then
+        fn = env.BC_GetInventory
+      end
+    end
+    if not fn and type(_G) == "table" and type(_G.BC_GetInventory) == "function" then
+      fn = _G.BC_GetInventory
+    end
+    if fn then
+      for _ = 1, math.max(1, Config.Inventory.ReadRetries or 1) do
+        local ok, res = pcall(fn)
+        if ok and type(res) == "table" then
+          local items = Core.normalizeList(res)
+          if #items > 0 then
+            Inventory.lastSource = "BC_GetInventory"
+            Inventory.lastReadAt = nowSec()
+            return items, "BC_GetInventory"
+          end
+        end
+      end
+    end
+    if Inventory.capture then
+      Inventory.lastSource = Inventory.captureSource or "capture"
+      return Core.normalizeList(Inventory.capture), Inventory.lastSource
+    end
+    if Config.Inventory.AllowUiScan and type(Inventory.scanUi) == "function" then
+      local okUi, uiItems = pcall(Inventory.scanUi)
+      if okUi and uiItems and #uiItems > 0 then
+        Inventory.lastSource = "ui-scan (Naeherung)"
+        Inventory.lastReadAt = nowSec()
+        return Core.normalizeList(uiItems), "ui-scan (Naeherung)"
+      end
+    end
+    return nil, "kein_adapter"
+  end
+
+  local TradeCapture = { last = nil, source = nil }
+
+  -- Spy-Rueckgabewerte auf Item-Arrays pruefen (Auto-Capture des Spiel-Inventars)
+  Spy.onReturn = function(self, method, args, ret)
+    if not Config.Inventory.AutoCaptureFromSpy then return end
+    if not Spy.enabled then return end
+    local found = Core.findItemArrays(ret)
+    if found then
+      local fullName = ""
+      pcall(function() fullName = self:GetFullName() end)
+      Inventory.acceptCapture(found, "spy-return " .. fullName)
+      return
+    end
+    -- Trade-Inhalt aus Argumenten von Trade-Remotes (Name enthaelt "trade")
+    if not Config.Trade.CaptureContentFromSpy then return end
+    local lname = ""
+    pcall(function() lname = string.lower(self.Name) end)
+    if lname:find("trade", 1, true) then
+      local argItems = Core.findItemArrays(args)
+      if argItems then
+        TradeCapture.last = Core.normalizeList(argItems)
+        TradeCapture.source = "spy-args " .. lname
+      end
+    end
+  end
+
+  ----------------------------------------------------------------------------
+  -- 7) TRADE-UI-ASSISTENZ (adaptive Erkennung ueber PlayerGui)
+  ----------------------------------------------------------------------------
+  local TradeAssist = { lastButtons = {}, lastScanAt = 0 }
+
+  local function containsAny(text, patterns)
+    if type(text) ~= "string" then return false end
+    local low = string.lower(text)
+    for _, p in ipairs(patterns or {}) do
+      if low:find(string.lower(p), 1, true) then return true end
+    end
+    return false
+  end
+
+  local function isVisibleInGui(obj)
+    local node = obj
+    local depth = 0
+    while node and depth < 8 do
+      if node == UiRef.screenGui then return false end
+      local ok, vis = pcall(function() return node.Visible end)
+      if ok and vis == false then return false end
+      local okp, parent = pcall(function() return node.Parent end)
+      if not okp then break end
+      node = parent
+      depth = depth + 1
+      if node == Players.LocalPlayer or node == game then break end
+    end
+    return true
+  end
+
+  ----------------------------------------------------------------------------
+  -- 7a) VIRTUAL-CLICK (firesignal -> getconnections -> Maus-Fallback)
+  ----------------------------------------------------------------------------
+  local Virtual = { lastMethod = nil, lastOk = nil, count = 0 }
+
+  function Virtual.methods()
+    return {
+      firesignal = (type(firesignal) == "function"),
+      connections = (type(getconnections) == "function"),
+      mouse = (type(mousemoveabs) == "function" and type(mouse1click) == "function")
+    }
+  end
+
+  local function guiCenterOf(btn)
+    local ok, pos, size = pcall(function()
+      return btn.AbsolutePosition, btn.AbsoluteSize
+    end)
+    if not ok or not pos or not size then return nil, nil end
+    return pos.X + size.X * 0.5, pos.Y + size.Y * 0.5
+  end
+
+  -- Klickt einen GuiButton virtuell. Reihenfolge:
+  --   1. firesignal(MouseButton1Click)   (Signal direkt ausloesen)
+  --   2. getconnections(...).Function    (verbundene Callbacks aufrufen)
+  --   3. mousemoveabs + mouse1click      (Mausposition auf Button-Mitte)
+  function Virtual.click(btn, why)
+    if not btn then return false, "kein Button" end
+    local okVis, vis = pcall(function() return btn.Visible end)
+    if okVis and vis == false then return false, "Button nicht sichtbar" end
+    local okActive, active = pcall(function() return btn.Active end)
+    local okInter, inter = pcall(function() return btn.Interactable end)
+    if (okActive and active == false) or (okInter and inter == false) then
+      return false, "Button deaktiviert"
+    end
+    local errs = {}
+
+    -- 1) firesignal
+    if type(firesignal) == "function" then
+      local ok, err = pcall(function()
+        local sig = btn.MouseButton1Click
+        if sig == nil then error("kein MouseButton1Click-Signal") end
+        firesignal(sig)
+      end)
+      if ok then
+        Virtual.lastMethod = "firesignal"
+        Virtual.lastOk = true
+        Virtual.count = Virtual.count + 1
+        return true, "firesignal"
+      end
+      errs[#errs + 1] = "firesignal: " .. tostring(err)
+    end
+
+    -- 2) getconnections
+    if type(getconnections) == "function" then
+      local ok, err = pcall(function()
+        local conns = getconnections(btn.MouseButton1Click)
+        if type(conns) ~= "table" or #conns == 0 then error("keine Verbindungen") end
+        local called = 0
+        for _, c in ipairs(conns) do
+          if type(c.Function) == "function" then
+            local okf, ef = pcall(c.Function)
+            if okf then called = called + 1 else errs[#errs + 1] = "callback: " .. tostring(ef) end
+          end
+        end
+        if called == 0 then error("kein aufrufbarer Callback") end
+      end)
+      if ok then
+        Virtual.lastMethod = "getconnections"
+        Virtual.lastOk = true
+        Virtual.count = Virtual.count + 1
+        return true, "getconnections"
+      end
+      errs[#errs + 1] = "getconnections: " .. tostring(err)
+    end
+
+    -- 3) Maus-Fallback an der Button-Mitte
+    if type(mousemoveabs) == "function" and type(mouse1click) == "function" then
+      local x, y = guiCenterOf(btn)
+      if x and y then
+        local ok, err = pcall(function()
+          mousemoveabs(x, y)
+          sleepSec(0.05)
+          mouse1click()
+        end)
+        if ok then
+          Virtual.lastMethod = "mouse"
+          Virtual.lastOk = true
+          Virtual.count = Virtual.count + 1
+          return true, "mouse (" .. math.floor(x) .. "," .. math.floor(y) .. ")"
+        end
+        errs[#errs + 1] = "mouse: " .. tostring(err)
+      else
+        errs[#errs + 1] = "mouse: Position nicht lesbar"
+      end
+    end
+
+    Virtual.lastMethod = "keine"
+    Virtual.lastOk = false
+    return false, (#errs > 0 and table.concat(errs, " | ") or "keine Klick-Methode verfuegbar")
+  end
+
+  function Virtual.clickAt(x, y)
+    if type(mousemoveabs) ~= "function" or type(mouse1click) ~= "function" then
+      return false, "mousemoveabs/mouse1click nicht verfuegbar"
+    end
+    local ok, err = pcall(function()
+      mousemoveabs(x, y)
+      sleepSec(0.05)
+      mouse1click()
+    end)
+    if ok then
+      Virtual.lastMethod = "mouse"
+      Virtual.count = Virtual.count + 1
+    end
+    return ok, ok and "mouse" or tostring(err)
+  end
+
+  local function hasAncestorMatching(obj, words, maxDepth)
+    if type(words) ~= "table" or #words == 0 then return false end
+    local node = obj
+    local depth = 0
+    while node and depth < (maxDepth or 5) do
+      local ok, nm = pcall(function() return string.lower(tostring(node.Name)) end)
+      if ok and nm and containsAny(nm, words) then return true end
+      local okp, parent = pcall(function() return node.Parent end)
+      if not okp then break end
+      node = parent
+      depth = depth + 1
+      if node == Players.LocalPlayer or node == game then break end
+    end
+    return false
+  end
+
+  ----------------------------------------------------------------------------
+  -- 7b) INVENTAR-SCAN AUS SICHTBARER UI (Naeherung, nur Huge/Titan/Titanic)
+  ----------------------------------------------------------------------------
+  function Inventory.scanUi()
+    if not Config.Inventory.AllowUiScan then return nil end
+    local lp = Players.LocalPlayer
+    if not lp then return nil end
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    local seen, out = {}, {}
+    pcall(function()
+      for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and isVisibleInGui(d) then
+          local t = tostring(d.Text or "")
+          if #t > 2 and #t < 80 then
+            local name, qty = t:match("^%s*(.-)%s*[xX×]%s*(%d+)%s*$")
+            local lowName = name and string.lower(name) or ""
+            if name and #name > 1 and (lowName:find("huge", 1, true) or lowName:find("titan", 1, true)) then
+              local q = tonumber(qty) or 0
+              if q > 0 and not seen[lowName] then
+                seen[lowName] = true
+                local itemType = "Huge"
+                if lowName:find("titanic", 1, true) then itemType = "Titanic"
+                elseif lowName:find("titan", 1, true) then itemType = "Titan" end
+                out[#out + 1] = {
+                  item_name = trim(name), variant = "ui-scan", quantity = q, item_type = itemType
+                }
+              end
+            end
+          end
+        end
+      end
+    end)
+    if #out == 0 then return nil end
+    return out
+  end
+
+  ----------------------------------------------------------------------------
+  -- 7c) GEMS-ANZEIGE (rein lesend: sichtbare Labels mit "gem")
+  ----------------------------------------------------------------------------
+  local Gems = { value = nil, text = "—", path = "—", updatedAt = 0 }
+
+  local function parseGemNumber(text)
+    local s = tostring(text or "")
+    local num, suffix = s:match("(%d[%d%.,]*)%s*([kKmMbB]?)")
+    if not num then return nil end
+    local clean = num:gsub(",", "")
+    if clean:find("%.") and clean:find(",", 1, true) then clean = clean:gsub("%.", "") end
+    local n = tonumber(clean)
+    if not n then return nil end
+    local suf = string.lower(suffix or "")
+    if suf == "k" then n = n * 1000
+    elseif suf == "m" then n = n * 1000000
+    elseif suf == "b" then n = n * 1000000000 end
+    return n
+  end
+
+  function Gems.read()
+    local lp = Players.LocalPlayer
+    if not lp then return Gems end
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return Gems end
+    local best = nil
+    pcall(function()
+      for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and isVisibleInGui(d) then
+          local nm = string.lower(tostring(d.Name))
+          local t = tostring(d.Text or "")
+          local lt = string.lower(t)
+          if (nm:find("gem", 1, true) or lt:find("gem", 1, true)) and #t < 60 then
+            local n = parseGemNumber(lt)
+            if n and (best == nil or n > best.value) then
+              local okPath, p = pcall(function() return d:GetFullName() end)
+              best = { value = n, text = trim(t), path = (okPath and p) or tostring(d.Name) }
+            end
+          end
+        end
+      end
+    end)
+    if best then
+      Gems.value = best.value
+      Gems.text = best.text
+      Gems.path = best.path
+      Gems.updatedAt = nowSec()
+    end
+    return Gems
+  end
+
+  ----------------------------------------------------------------------------
+  -- 7d) DISCOVERY (Remotes + sichtbare Buttons automatisch im Spiel finden)
+  ----------------------------------------------------------------------------
+  local Discovery = {
+    remotes = {},          -- { name, className, path, category }
+    remoteRefs = {},       -- category -> { Instanzen }
+    allRemotes = {},       -- { Instanzen } (fuer Inventar-Probe)
+    buttons = {},          -- { text, name, category, className, path }
+    buttonRefs = {},       -- category -> { Instanzen }
+    lastScanAt = 0, scanning = false, scanCount = 0, scannedDescendants = 0,
+    lastProbeAt = 0, probeLog = {}, probedAt = {},
+    summary = "noch nicht gescannt"
+  }
+
+  local REMOTE_CATEGORIES = {
+    { cat = "trade", words = { "trade", "tausch", "handel" } },
+    { cat = "accept", words = { "accept", "confirm", "annehmen", "bestaetigen", "bestätigen" } },
+    { cat = "ready", words = { "ready", "bereit" } },
+    { cat = "inventory", words = { "inventory", "inventar", "getpets", "getitems", "mypets", "getowned", "petdata" } },
+    { cat = "gems", words = { "gem", "diamond", "diamant" } },
+    { cat = "deposit", words = { "deposit", "einzahl", "withdraw", "auszahl" } },
+    { cat = "gift", words = { "gift", "mail", "postfach" } }
+  }
+
+  local function categoryOf(text)
+    local low = string.lower(tostring(text or ""))
+    for _, rule in ipairs(REMOTE_CATEGORIES) do
+      for _, w in ipairs(rule.words) do
+        if low:find(w, 1, true) then return rule.cat end
+      end
+    end
+    return "sonstige"
+  end
+
+  local function categorizeButton(label, name)
+    local low = string.lower(tostring(label or "") .. " " .. tostring(name or ""))
+    if containsAny(low, Config.TradeUI.RequestPatterns) then return "request" end
+    if containsAny(low, Config.TradeUI.ReadyPatterns) then return "ready" end
+    if containsAny(low, Config.TradeUI.AcceptPatterns) then return "accept" end
+    if containsAny(low, Config.TradeUI.CancelPatterns) then return "cancel" end
+    if containsAny(low, Config.TradeUI.CompletePatterns) then return "complete" end
+    if containsAny(low, Config.TradeUI.DialogPatterns) then return "dialog" end
+    if low:find("trade", 1, true) or low:find("tausch", 1, true) then return "trade" end
+    return "sonstige"
+  end
+
+  local function scanButtonsForDiscovery()
+    Discovery.buttons = {}
+    Discovery.buttonRefs = {}
+    local lp = Players.LocalPlayer
+    if not lp then return end
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return end
+    pcall(function()
+      for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("ImageButton")) and isVisibleInGui(d) then
+          local text = ""
+          pcall(function() text = tostring(d.Text or "") end)
+          local label = text ~= "" and text or tostring(d.Name)
+          local cat = categorizeButton(label, d.Name)
+          if #Discovery.buttons < 240 then
+            local okPath, p = pcall(function() return d:GetFullName() end)
+            Discovery.buttons[#Discovery.buttons + 1] = {
+              text = trim(label), name = tostring(d.Name), category = cat,
+              className = d.ClassName, path = (okPath and p) or tostring(d.Name)
+            }
+          end
+          if cat ~= "sonstige" then
+            Discovery.buttonRefs[cat] = Discovery.buttonRefs[cat] or {}
+            Discovery.buttonRefs[cat][#Discovery.buttonRefs[cat] + 1] = d
+          end
+        end
+      end
+    end)
+  end
+
+  local function scanRemotesForDiscovery(yieldEvery)
+    Discovery.remotes = {}
+    Discovery.remoteRefs = {}
+    Discovery.allRemotes = {}
+    local maxD = tonumber(Config.Discovery.MaxDescendants) or 7000
+    local count = 0
+    local ok = pcall(function()
+      for _, d in ipairs(game:GetDescendants()) do
+        count = count + 1
+        if count > maxD then break end
+        if yieldEvery and (count % 350 == 0) then sleepSec(0.01) end
+        if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent"))
+          and not (UiRef.screenGui and d:IsDescendantOf(UiRef.screenGui)) then
+          local okn, nm = pcall(function() return d.Name end)
+          local name = tostring((okn and nm) or "?")
+          local cat = categoryOf(name)
+          local okp, p = pcall(function() return d:GetFullName() end)
+          if #Discovery.remotes < 600 then
+            Discovery.remotes[#Discovery.remotes + 1] = {
+              name = name, className = d.ClassName, category = cat,
+              path = (okp and p) or name
+            }
+          end
+          if #Discovery.allRemotes < 600 then
+            Discovery.allRemotes[#Discovery.allRemotes + 1] = d
+          end
+          if cat ~= "sonstige" then
+            Discovery.remoteRefs[cat] = Discovery.remoteRefs[cat] or {}
+            Discovery.remoteRefs[cat][#Discovery.remoteRefs[cat] + 1] = d
+          end
+        end
+      end
+    end)
+    Discovery.scannedDescendants = count
+    return ok
+  end
+
+  function Discovery.finishSummary()
+    Discovery.lastScanAt = nowSec()
+    Discovery.scanCount = Discovery.scanCount + 1
+    local catCounts = {}
+    for _, r in ipairs(Discovery.remotes) do
+      if r.category ~= "sonstige" then catCounts[r.category] = (catCounts[r.category] or 0) + 1 end
+    end
+    local parts = {}
+    for _, rule in ipairs(REMOTE_CATEGORIES) do
+      parts[#parts + 1] = rule.cat .. "=" .. tostring(catCounts[rule.cat] or 0)
+    end
+    Discovery.summary = string.format("Remotes: %d (in %d Objekten) · sichtbare Buttons: %d · %s",
+      #Discovery.remotes, Discovery.scannedDescendants, #Discovery.buttons, table.concat(parts, " "))
+  end
+
+  -- Synchroner Scan (z. B. Button "Jetzt scannen")
+  function Discovery.scan()
+    if Discovery.scanning then return end
+    Discovery.scanning = true
+    local ok, err = pcall(function()
+      scanRemotesForDiscovery(false)
+      scanButtonsForDiscovery()
+      Discovery.finishSummary()
+    end)
+    if not ok then Discovery.summary = "Scan-Fehler: " .. short(err, 120) end
+    Discovery.scanning = false
+  end
+
+  -- Asynchroner Scan (periodisch, gibt zwischendurch ab)
+  function Discovery.run()
+    if Discovery.scanning then return end
+    Discovery.scanning = true
+    spawnFn(function()
+      local ok, err = pcall(function()
+        scanRemotesForDiscovery(true)
+        scanButtonsForDiscovery()
+        Discovery.finishSummary()
+        Discovery.probeInventoryRemotes()
+      end)
+      if not ok then Discovery.summary = "Scan-Fehler: " .. short(err, 120) end
+      Discovery.scanning = false
+      Log.add("Discovery: " .. Discovery.summary, "info")
+    end)
+  end
+
+  -- Frische Button-Suche mit Filter (fuer AutoPilot)
+  function Discovery.findButtons(filterFn, limit)
+    local out = {}
+    local lp = Players.LocalPlayer
+    if not lp then return out end
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return out end
+    pcall(function()
+      for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("ImageButton")) and isVisibleInGui(d) then
+          local text = ""
+          pcall(function() text = tostring(d.Text or "") end)
+          local label = text ~= "" and text or tostring(d.Name)
+          if filterFn(d, label) then
+            out[#out + 1] = d
+            if limit and #out >= limit then break end
+          end
+        end
+      end
+    end)
+    return out
+  end
+
+  function Discovery.isButtonEnabled(btn)
+    if not btn then return false end
+    local okA, active = pcall(function() return btn.Active end)
+    if okA and active == false then return false end
+    local okI, inter = pcall(function() return btn.Interactable end)
+    if okI and inter == false then return false end
+    local okS, size = pcall(function() return btn.AbsoluteSize end)
+    if okS and size and (size.X < 8 or size.Y < 8) then return false end
+    return isVisibleInGui(btn)
+  end
+
+  -- Inventar-RemoteFunctions (nur lesende Get*-Namen, niemals Kauf/Trade-Aktionen)
+  local PROBE_INCLUDE = { "getinventory", "getinv", "inventory", "getpets", "getitems", "mypets", "getowned", "petdata", "getpet" }
+  local PROBE_EXCLUDE = {
+    "buy", "purchase", "sell", "trade", "accept", "decline", "deposit", "withdraw", "grant", "claim",
+    "delete", "remove", "destroy", "equip", "unequip", "spawn", "hatch", "use", "open", "gift", "send",
+    "redeem", "craft", "fuse", "combine", "upgrade", "evolve", "index"
+  }
+
+  function Discovery.eligibleProbeRemote(d)
+    if not d or d.ClassName ~= "RemoteFunction" then return false end
+    local ok, nm = pcall(function() return string.lower(d.Name) end)
+    if not ok or not nm then return false end
+    local inc = false
+    for _, w in ipairs(PROBE_INCLUDE) do
+      if nm:find(w, 1, true) then inc = true; break end
+    end
+    if not inc then return false end
+    for _, w in ipairs(PROBE_EXCLUDE) do
+      if nm:find(w, 1, true) then return false end
+    end
+    return true
+  end
+
+  function Discovery.probeInventoryRemotes()
+    if not Config.Discovery.ProbeInventoryRemotes then return end
+    if Runtime.lastPhase == "trade" or Runtime.lastPhase == "inventory_after" then return end
+    local now = nowSec()
+    if (now - Discovery.lastProbeAt) < 5 then return end
+    Discovery.lastProbeAt = now
+    local interval = tonumber(Config.Discovery.ProbeIntervalSeconds) or 60
+    local maxPer = tonumber(Config.Discovery.ProbeMaxPerCycle) or 6
+    local tries = 0
+    for _, d in ipairs(Discovery.allRemotes) do
+      if tries >= maxPer then break end
+      if Discovery.eligibleProbeRemote(d) then
+        local okp, path = pcall(function() return d:GetFullName() end)
+        path = (okp and path) or tostring(d.Name)
+        local last = Discovery.probedAt[path] or 0
+        if (now - last) >= interval then
+          Discovery.probedAt[path] = now
+          tries = tries + 1
+          local ok, ret = pcall(function() return d:InvokeServer() end)
+          local line
+          if ok then
+            local found = Core.findItemArrays(ret)
+            if found then
+              local list = Core.normalizeList(found)
+              Inventory.acceptCapture(list, "discovery " .. tostring(d.Name))
+              line = string.format("%s: Item-Liste erkannt (%d Items)", tostring(d.Name), #list)
+              Log.add("Discovery: Inventar ueber " .. tostring(d.Name) .. " gelesen (" .. #list .. " Items)", "info")
+            else
+              line = string.format("%s: Antwort ohne Item-Liste", tostring(d.Name))
+            end
+          else
+            line = string.format("%s: Aufruf abgelehnt (%s)", tostring(d.Name), short(ret, 60))
+          end
+          Discovery.probeLog[#Discovery.probeLog + 1] = line
+          if #Discovery.probeLog > 24 then table.remove(Discovery.probeLog, 1) end
+        end
+      end
+    end
+  end
+
+  function TradeAssist.scan()
+    TradeAssist.lastButtons = { ready = {}, accept = {}, cancel = {}, complete = {} }
+    local lp = Players.LocalPlayer
+    if not lp then return TradeAssist.lastButtons end
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return TradeAssist.lastButtons end
+    local ok = pcall(function()
+      for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextButton") or d:IsA("ImageButton") then
+          local text = ""
+          pcall(function() text = tostring(d.Text or "") end)
+          local label = string.lower(text ~= "" and text or tostring(d.Name))
+          if isVisibleInGui(d) then
+            if containsAny(label, Config.TradeUI.ReadyPatterns) then
+              TradeAssist.lastButtons.ready[#TradeAssist.lastButtons.ready + 1] = d
+            end
+            if containsAny(label, Config.TradeUI.AcceptPatterns) then
+              TradeAssist.lastButtons.accept[#TradeAssist.lastButtons.accept + 1] = d
+            end
+            if containsAny(label, Config.TradeUI.CancelPatterns) then
+              TradeAssist.lastButtons.cancel[#TradeAssist.lastButtons.cancel + 1] = d
+            end
+            if containsAny(label, Config.TradeUI.CompletePatterns) then
+              TradeAssist.lastButtons.complete[#TradeAssist.lastButtons.complete + 1] = d
+            end
+          end
+        end
+      end
+    end)
+    TradeAssist.lastScanAt = nowSec()
+    return TradeAssist.lastButtons
+  end
+
+  function TradeAssist.click(btn)
+    return Virtual.click(btn, "tradeassist")
+  end
+
+  function TradeAssist.clickFirst(kind)
+    local btns = TradeAssist.scan()
+    local list = btns[kind] or {}
+    if #list == 0 then return false, "kein " .. tostring(kind) .. "-Button sichtbar" end
+    return TradeAssist.click(list[1])
+  end
+
+  function TradeAssist.hasTradeWindow()
+    local lp = Players.LocalPlayer
+    if not lp then return false end
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    local found = false
+    pcall(function()
+      for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiObject") and isVisibleInGui(d) then
+          local nm = string.lower(tostring(d.Name))
+          if nm:find("trade", 1, true) and not d:IsDescendantOf(UiRef.screenGui or pg) then
+            local ok, text = pcall(function() return d.Text end)
+            local txt = string.lower(tostring((ok and text) or ""))
+            if (not text or txt:find("trade", 1, true) or nm == "trade") then
+              found = true
+              break
+            end
+          end
+        end
+      end
+    end)
+    return found
+  end
+
+  ----------------------------------------------------------------------------
+  -- 8) CHAT-BEOBACHTUNG (Code, Spieler-Accept, Abschluss, Abbruch)
+  ----------------------------------------------------------------------------
+  local Chat = { last = "", codeSeen = false, playerAccepted = false, completed = false, cancelled = false, listenerOk = false }
+
+  local function activePlayerUsername()
+    return Runtime.activeTx and string.lower(tostring(Runtime.activeTx.player or "")) or ""
+  end
+
+  local function onChatMessage(text, senderName, senderId)
+    Chat.last = tostring(text or "")
+    if not Runtime.activeTx then return end
+    local tx = Runtime.activeTx
+    local fromPlayer = false
+    if senderName and string.lower(senderName) == activePlayerUsername() then fromPlayer = true end
+    if senderId and tx.player_user_id and tostring(senderId) == tostring(tx.player_user_id) then fromPlayer = true end
+    if not fromPlayer and type(text) == "string" and string.lower(text):find(activePlayerUsername(), 1, true) then
+      fromPlayer = true
+    end
+    local code = Core.parseCode(text)
+    if fromPlayer and code and tx.code and code == tostring(tx.code) then
+      Chat.codeSeen = true
+      Chat.lastCode = code
+    end
+    if (fromPlayer or senderName == nil) and containsAny(text, Config.TradeUI.PlayerAcceptPatterns) then
+      Chat.playerAccepted = true
+    end
+    if containsAny(text, Config.TradeUI.CompletePatterns) then Chat.completed = true end
+    if containsAny(text, Config.TradeUI.CancelPatterns) then Chat.cancelled = true end
+  end
+
+  function Chat.watch()
+    if Chat.listenerOk then return end
+    local okTcs, tcs = pcall(function() return game:GetService("TextChatService") end)
+    if okTcs and tcs then
+      pcall(function()
+        tcs.MessageReceived:Connect(function(msg)
+          local text = ""
+          local senderName, senderId = nil, nil
+          pcall(function() text = msg.Text or "" end)
+          pcall(function()
+            local src = msg.TextSource
+            if src then
+              senderId = src.UserId
+              local plr = Players:GetPlayerByUserId(src.UserId)
+              if plr then senderName = plr.Name end
+            end
+          end)
+          onChatMessage(text, senderName, senderId)
+        end)
+        Chat.listenerOk = true
+      end)
+    end
+    if not Chat.listenerOk then
+      pcall(function()
+        local chat = game:GetService("Chat")
+        if chat and chat.MessageReceived then
+          chat.MessageReceived:Connect(function(text, player)
+            onChatMessage(text, player and player.Name or nil, player and player.UserId or nil)
+          end)
+          Chat.listenerOk = true
+        end
+      end)
+    end
+  end
+
+  -- Auf sichtbare UI-Texte reagieren (nur Code + eindeutige Abschlussmeldungen,
+  -- damit Button-Beschriftungen wie "Cancel"/"Accept" nichts falsch ausloesen)
+  function Chat.pollVisibleTexts()
+    if not Runtime.activeTx then return end
+    local tx = Runtime.activeTx
+    local lp = Players.LocalPlayer
+    if not lp then return end
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return end
+    pcall(function()
+      for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and isVisibleInGui(d) then
+          local t = tostring(d.Text or "")
+          if #t > 3 and #t < 220 then
+            local code = Core.parseCode(t)
+            if code and tx.code and code == tostring(tx.code) then Chat.codeSeen = true end
+            local low = string.lower(t)
+            if low:find("trade", 1, true) and containsAny(low, Config.TradeUI.CompletePatterns)
+              and not low:find("button", 1, true) then
+              Chat.completed = true
+            end
+          end
+        end
+      end
+    end)
+  end
+
+  ----------------------------------------------------------------------------
+  -- 9) BACKDOOR-/PAYLOAD-SCANNER (statisch, loest nichts aus)
+  ----------------------------------------------------------------------------
+  local Scanner = { results = {}, running = false, lastSummary = "noch nicht ausgefuehrt" }
+
+  local NAME_RULES = {
+    { pattern = "backdoor", severity = "HOCH", reason = "Name enthaelt 'backdoor'" },
+    { pattern = "stealer", severity = "HOCH", reason = "Name enthaelt 'stealer'" },
+    { pattern = "logger", severity = "HOCH", reason = "Name enthaelt 'logger'" },
+    { pattern = "webhook", severity = "HOCH", reason = "Name enthaelt 'webhook'" },
+    { pattern = "inject", severity = "HOCH", reason = "Name enthaelt 'inject'" },
+    { pattern = "loadstring", severity = "HOCH", reason = "Name enthaelt 'loadstring'" },
+    { pattern = "freescript", severity = "HOCH", reason = "Name enthaelt 'freescript'" },
+    { pattern = "admin", severity = "MITTEL", reason = "Name enthaelt 'admin' (Pruefen ob legitim)" },
+    { pattern = "give", severity = "MITTEL", reason = "Name enthaelt 'give' (Pruefen ob legitim)" },
+    { pattern = "hack", severity = "HOCH", reason = "Name enthaelt 'hack'" },
+    { pattern = "steal", severity = "HOCH", reason = "Name enthaelt 'steal'" },
+    { pattern = "freegems", severity = "HOCH", reason = "Name enthaelt 'freegems'" },
+    { pattern = "reward", severity = "NIEDRIG", reason = "Name enthaelt 'reward' (Pruefen ob legitim)" }
+  }
+
+  local CONTENT_RULES = {
+    { lua = "loadstring%s*%(", severity = "HOCH", reason = "dynamisches loadstring" },
+    { lua = "require%s*%(%s*%d+%s*%)", severity = "MITTEL", reason = "require einer numerischen Asset-ID" },
+    { lua = "discord%.com/api/webhooks", severity = "HOCH", reason = "Discord-Webhook im Code" },
+    { lua = "game%s*:HttpGet%s*%(", severity = "HOCH", reason = "Externer HTTP-Abruf im Code" },
+    { lua = "syn%.request", severity = "MITTEL", reason = "Executor-HTTP-Aufruf im Code" },
+    { lua = "setclipboard%s*%(", severity = "MITTEL", reason = "Zugriff auf Zwischenablage" },
+    { lua = "firetouchinterest", severity = "MITTEL", reason = "Touch-Interaktion (Exploit-Muster)" },
+    { lua = "getgenv%s*%(", severity = "NIEDRIG", reason = "Zugriff auf globale Executor-Umgebung" }
+  }
+
+  local function scanStringContent(content, path, out)
+    if type(content) ~= "string" or #content == 0 then return end
+    for _, rule in ipairs(CONTENT_RULES) do
+      if content:find(rule.lua) then
+        out[#out + 1] = { severity = rule.severity, kind = "Inhalt", path = path, detail = rule.reason }
+      end
+    end
+    local urls = {}
+    for url in content:gmatch("https?://[%w%._%-%:%/%?%&=%#@]+") do
+      if #urls < 6 then urls[#urls + 1] = url end
+    end
+    if #urls > 0 then
+      out[#out + 1] = { severity = "MITTEL", kind = "Inhalt", path = path, detail = "URLs: " .. table.concat(urls, " | "):sub(1, 220) }
+    end
+    local b64 = content:match("[A-Za-z0-9%+/=]+")
+    if b64 and #b64 >= 160 and #b64 == #content then
+      out[#out + 1] = { severity = "MITTEL", kind = "Inhalt", path = path, detail = "Sehr langer Base64-artiger Block (" .. #b64 .. " Zeichen)" }
+    end
+  end
+
+  function Scanner.run(onDone)
+    if Scanner.running then return end
+    Scanner.running = true
+    Scanner.results = {}
+    spawnFn(function()
+      local count = 0
+      local seen = {}
+      local ok = pcall(function()
+        for _, d in ipairs(game:GetDescendants()) do
+          count = count + 1
+          if count > (Config.Scanner.MaxDescendants or 6000) then break end
+          local path = "?"
+          pcall(function() path = d:GetFullName() end)
+          local lname = string.lower(tostring(d.Name))
+          local isScript = d:IsA("Script") or d:IsA("LocalScript") or d:IsA("ModuleScript")
+          for _, rule in ipairs(NAME_RULES) do
+            if lname:find(rule.pattern, 1, true) then
+              local key = path .. "|" .. rule.pattern
+              if not seen[key] then
+                seen[key] = true
+                Scanner.results[#Scanner.results + 1] = {
+                  severity = rule.severity,
+                  kind = (isScript and "Script-Name") or (isRemoteInstance(d) and "Remote-Name") or "Objektname",
+                  path = path,
+                  detail = rule.reason
+                }
+              end
+            end
+          end
+          if isScript and Config.Scanner.IncludeBytecode then
+            local src = nil
+            if type(getscriptbytecode) == "function" then
+              local okb, b = pcall(getscriptbytecode, d)
+              if okb and type(b) == "string" then src = b end
+            end
+            if src == nil then
+              local oks, s = pcall(function() return d.Source end)
+              if oks and type(s) == "string" and s ~= "" then src = s end
+            end
+            if src then scanStringContent(src, path, Scanner.results) end
+          end
+          if count % 400 == 0 then sleepSec(0) end
+        end
+      end)
+      local highs, mids, lows = 0, 0, 0
+      for _, r in ipairs(Scanner.results) do
+        if r.severity == "HOCH" then highs = highs + 1
+        elseif r.severity == "MITTEL" then mids = mids + 1
+        else lows = lows + 1 end
+      end
+      Scanner.lastSummary = string.format("%d Objekte geprueft · %d HOCH · %d MITTEL · %d NIEDRIG%s",
+        count, highs, mids, lows, ok and "" or " (Scan teilweise fehlgeschlagen)")
+      Scanner.running = false
+      Log.add("Scanner: " .. Scanner.lastSummary, highs > 0 and "warn" or "info")
+      if type(onDone) == "function" then pcall(onDone, Scanner.results) end
+    end)
+  end
+
+  ----------------------------------------------------------------------------
+  -- 10) ANTI-AFK (separate Funktion, standardmaessig aktiv)
+  ----------------------------------------------------------------------------
+  local AntiAFK = { running = false, ticks = 0, lastError = nil }
+
+  function AntiAFK.start()
+    if AntiAFK.running then return end
+    AntiAFK.running = true
+    spawnFn(function()
+      while AntiAFK.running do
+        if Config.AntiAFK.Enabled then
+          local ok, err = pcall(function()
+            if Players.LocalPlayer then
+              local vu = game:GetService("VirtualUser")
+              vu:CaptureController()
+              vu:ClickButton1(Vector2.new(4, 4))
+              AntiAFK.ticks = AntiAFK.ticks + 1
+            end
+          end)
+          if not ok then AntiAFK.lastError = tostring(err) end
+        end
+        sleepSec(math.max(10, tonumber(Config.AntiAFK.IntervalSeconds) or 60))
+      end
+    end)
+  end
+
+  function AntiAFK.stop()
+    AntiAFK.running = false
+  end
+
+  ----------------------------------------------------------------------------
+  -- 11) AUTO-REJOIN (separate Funktion, nutzt gespeicherten Fortschritt)
+  ----------------------------------------------------------------------------
+  local AutoRejoin = { lostSince = 0, attempts = 0, running = false, lastError = nil }
+
+  function AutoRejoin.start()
+    if AutoRejoin.running then return end
+    AutoRejoin.running = true
+    spawnFn(function()
+      while AutoRejoin.running do
+        sleepSec(3)
+        if Config.AutoRejoin.Enabled then
+          local loaded = pcall(function()
+            return game:IsLoaded() and Players.LocalPlayer ~= nil and Players.LocalPlayer.Parent ~= nil
+          end)
+          if loaded and Players.LocalPlayer then
+            AutoRejoin.lostSince = 0
+            AutoRejoin.attempts = 0
+          else
+            if AutoRejoin.lostSince == 0 then
+              AutoRejoin.lostSince = nowSec()
+              persistState()
+              Log.add("Verbindung verloren – Auto-Rejoin beobachtet", "warn")
+            elseif (nowSec() - AutoRejoin.lostSince) >= (tonumber(Config.AutoRejoin.DelaySeconds) or 8) then
+              if AutoRejoin.attempts < (tonumber(Config.AutoRejoin.MaxAttempts) or 5) then
+                AutoRejoin.attempts = AutoRejoin.attempts + 1
+                persistState()
+                if type(queue_on_teleport) == "function" and Config.AutoRejoin.RequeueOnTeleport then
+                  pcall(queue_on_teleport, "-- BloxyCentral Bot: bitte Script nach Rejoin erneut ausfuehren (Fortschritt wird automatisch fortgesetzt)")
+                end
+                local ok, err = pcall(function()
+                  TeleportService:Teleport(game.PlaceId)
+                end)
+                if not ok then
+                  pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId) end)
+                end
+                AutoRejoin.lastError = ok and nil or tostring(err)
+                Log.add("Auto-Rejoin Versuch " .. AutoRejoin.attempts, "warn")
+                sleepSec(math.min(30, 5 * AutoRejoin.attempts))
+              end
+            end
+          end
+        end
+      end
+    end)
+  end
+
+  --[[ ENDE TEIL 2 ]]
+
+  ----------------------------------------------------------------------------
+  -- 12) JOB-STEUERUNG (Einzahlung/Auszahlung, 3-Wege-Abgleich, Wiederaufnahme)
+  ----------------------------------------------------------------------------
+  local Ui = {
+    refresh = function() end,
+    setConn = function() end,
+    promptInventory = function() end,
+    notify = function() end
+  }
+
+  local Manual = {
+    playerConfirmed = false,
+    codeConfirmed = false,
+    playerAccepted = false,
+    tradeDone = false,
+    tradeCancelled = false,
+    inventoryReady = false
+  }
+
+  local function resetManual()
+    Manual.playerConfirmed = false
+    Manual.codeConfirmed = false
+    Manual.playerAccepted = false
+    Manual.tradeDone = false
+    Manual.tradeCancelled = false
+    Manual.inventoryReady = false
+  end
+
+  ----------------------------------------------------------------------------
+  -- 12a) AUTOPILOT (Auto-READY, Anfrage annehmen, ACCEPT nach Spieler-Signal,
+  --      Erfolgsdialog bestaetigen, Auszahlungs-Items im Trade markieren)
+  --      Alle Klicks laufen ueber Virtual.click (firesignal/getconnections/Maus).
+  --      Die Buchung entscheidet weiterhin NUR der Server (bc_tx_submit).
+  ----------------------------------------------------------------------------
+  local AutoPilot = {
+    tx = nil,
+    lastReadyClick = 0,
+    lastAcceptClick = 0,
+    lastRequestClick = 0,
+    lastDialogClick = 0,
+    lastAddClick = 0,
+    lastScan = 0,
+    playerAcceptedAt = 0,
+    lastButtons = { ready = 0, accept = 0, cancel = 0, complete = 0 },
+    counts = { ready = 0, accept = 0, request = 0, dialog = 0, items = 0 },
+    added = {},
+    lastAction = "—",
+    startedAt = 0
+  }
+
+  function AutoPilot.begin(tx)
+    AutoPilot.tx = tx
+    AutoPilot.lastReadyClick = 0
+    AutoPilot.lastAcceptClick = 0
+    AutoPilot.lastRequestClick = 0
+    AutoPilot.lastDialogClick = 0
+    AutoPilot.lastAddClick = 0
+    AutoPilot.lastScan = 0
+    AutoPilot.playerAcceptedAt = 0
+    AutoPilot.lastButtons = { ready = 0, accept = 0, cancel = 0, complete = 0 }
+    AutoPilot.counts = { ready = 0, accept = 0, request = 0, dialog = 0, items = 0 }
+    AutoPilot.added = {}
+    AutoPilot.lastAction = "gestartet"
+    AutoPilot.startedAt = monoMs()
+  end
+
+  function AutoPilot.noteAction(text)
+    AutoPilot.lastAction = tostring(text)
+  end
+
+  -- Sichtbare Spiel-Signale fuer "Spieler hat ACCEPT geklickt" (zusaetzlich zu Chat/Operator)
+  function AutoPilot.detectPlayerAccept()
+    local lp = Players.LocalPlayer
+    if not lp then return false end
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    local found = false
+    pcall(function()
+      for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and isVisibleInGui(d) then
+          local t = tostring(d.Text or "")
+          if #t > 3 and #t < 160 then
+            local low = string.lower(t)
+            if containsAny(low, Config.TradeUI.PlayerAcceptPatterns) then
+              found = true
+              break
+            end
+          end
+        end
+      end
+    end)
+    return found
+  end
+
+  -- Eingehende Trade-Anfrage annehmen (waehrend waiting_player / waiting_code)
+  function AutoPilot.requestTick(tx)
+    if not (Config.Trade.Mode == "auto" and Config.Trade.AutoAccept) then return end
+    local now = monoMs()
+    if (now - AutoPilot.lastRequestClick) < 3500 then return end
+    local acceptWords = { "accept", "annehmen", "confirm", "bestaetigen", "bestätigen", "join", "beitreten", "yes", "ja" }
+    local candidates = Discovery.findButtons(function(d, label)
+      local low = string.lower(tostring(label or ""))
+      if not containsAny(low, acceptWords) then return false end
+      if containsAny(low, Config.TradeUI.CancelPatterns) then return false end
+      if containsAny(low, Config.TradeUI.RequestPatterns) then return true end
+      local dname = string.lower(tostring(d.Name or ""))
+      if containsAny(dname, Config.TradeUI.RequestPatterns) then return true end
+      if hasAncestorMatching(d, Config.TradeUI.RequestPatterns, 5) then return true end
+      return false
+    end, 3)
+    if #candidates == 0 then return end
+    for _, btn in ipairs(candidates) do
+      if Discovery.isButtonEnabled(btn) then
+        AutoPilot.lastRequestClick = now
+        AutoPilot.counts.request = AutoPilot.counts.request + 1
+        local ok, msg = Virtual.click(btn, "request")
+        AutoPilot.noteAction("Trade-Anfrage angenommen: " .. tostring(msg))
+        Log.add("AutoPilot: eingehende Trade-Anfrage per " .. tostring(msg) .. " angenommen", ok and "info" or "warn")
+        pcall(function() Ui.refresh() end)
+        return
+      end
+    end
+  end
+
+  local function itemNameMatches(label, itemName)
+    local lowLabel = string.lower(tostring(label or ""))
+    local lowName = string.lower(tostring(itemName or ""))
+    if lowName == "" then return false end
+    if lowLabel == lowName then return true end
+    if #lowName >= 3 and lowLabel:find(lowName, 1, true) then return true end
+    return false
+  end
+
+  -- Auszahlung: gewuenschte Items im offenen Trade-Fenster anklicken (Namensabgleich)
+  function AutoPilot.addItems(tx, now)
+    if (now - AutoPilot.lastAddClick) < 1200 then return end
+    if not AutoPilot.added then AutoPilot.added = {} end
+    local draft = nil
+    for _, it in ipairs(tx.items or {}) do
+      local n = Core.normalizeItem(it)
+      if n then
+        local key = Core.keyOf(n.item_name, n.variant)
+        local need = n.quantity or 1
+        local have = AutoPilot.added[key] or 0
+        if have < need then
+          draft = { item = n, key = key, need = need, have = have }
+          break
+        end
+      end
+    end
+    if not draft then return end
+    local candidates = Discovery.findButtons(function(d, label)
+      if not itemNameMatches(label, draft.item.item_name) then return false end
+      local low = string.lower(tostring(label or ""))
+      if containsAny(low, Config.TradeUI.ReadyPatterns) or containsAny(low, Config.TradeUI.AcceptPatterns)
+        or containsAny(low, Config.TradeUI.CancelPatterns) then return false end
+      if hasAncestorMatching(d, { "confirm", "accept", "ready" }, 3) then return false end
+      return true
+    end, 5)
+    if #candidates == 0 then return end
+    for _, b in ipairs(candidates) do
+      if Discovery.isButtonEnabled(b) then
+        AutoPilot.lastAddClick = now
+        local ok, msg = Virtual.click(b, "additem")
+        if ok then
+          AutoPilot.added[draft.key] = draft.have + 1
+          AutoPilot.counts.items = AutoPilot.counts.items + 1
+          AutoPilot.noteAction(string.format("Item markiert: %s (%d/%d)", draft.item.item_name, draft.have + 1, draft.need))
+          Log.add(string.format("AutoPilot: Item im Trade markiert: %s (%d/%d) per %s",
+            draft.item.item_name, draft.have + 1, draft.need, tostring(msg)), "info")
+        else
+          Log.add("AutoPilot: Item-Klick fehlgeschlagen (" .. tostring(msg) .. ")", "warn")
+        end
+        return
+      end
+    end
+  end
+
+  -- Sichtbare Abschlussmeldung (z. B. "Trade Completed", "Trade erfolgreich")
+  function AutoPilot.detectCompletion()
+    local lp = Players.LocalPlayer
+    if not lp then return false end
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    local found = false
+    pcall(function()
+      for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and isVisibleInGui(d) then
+          local t = tostring(d.Text or "")
+          if #t > 3 and #t < 160 then
+            local low = string.lower(t)
+            if containsAny(low, Config.TradeUI.CompletePatterns) then
+              found = true
+              break
+            end
+          end
+        end
+      end
+    end)
+    return found
+  end
+
+  -- Wird aus Job.run/tradeTick aufgerufen, sobald die Trade-Phase laeuft
+  function AutoPilot.tradeTick(tx)
+    if Config.Trade.Mode ~= "auto" then return end
+    local now = monoMs()
+    if (now - AutoPilot.lastScan) < 850 then return end
+    AutoPilot.lastScan = now
+    local completionSeen = Chat.completed or Manual.tradeDone or AutoPilot.detectCompletion()
+
+    local readyBtns = Discovery.findButtons(function(d, label)
+      local low = string.lower(tostring(label or ""))
+      return containsAny(low, Config.TradeUI.ReadyPatterns)
+        and not containsAny(low, Config.TradeUI.AcceptPatterns)
+        and not containsAny(low, Config.TradeUI.CancelPatterns)
+        and not containsAny(low, Config.TradeUI.RequestPatterns)
+    end, 4)
+    local acceptBtns = Discovery.findButtons(function(d, label)
+      local low = string.lower(tostring(label or ""))
+      return containsAny(low, Config.TradeUI.AcceptPatterns)
+        and not containsAny(low, Config.TradeUI.CancelPatterns)
+        and not containsAny(low, Config.TradeUI.RequestPatterns)
+    end, 4)
+    local cancelBtns = Discovery.findButtons(function(d, label)
+      return containsAny(string.lower(tostring(label or "")), Config.TradeUI.CancelPatterns)
+    end, 2)
+    local completeBtns = Discovery.findButtons(function(d, label)
+      local low = string.lower(tostring(label or ""))
+      if containsAny(low, Config.TradeUI.CompletePatterns) then return true end
+      if completionSeen and containsAny(low, Config.TradeUI.DialogPatterns) then return true end
+      return false
+    end, 4)
+    AutoPilot.lastButtons = { ready = #readyBtns, accept = #acceptBtns, cancel = #cancelBtns, complete = #completeBtns }
+
+    -- 1) READY (Bot ist bereit)
+    if Config.Trade.AutoReady and #readyBtns > 0 and (now - AutoPilot.lastReadyClick) > 2500 then
+      for _, b in ipairs(readyBtns) do
+        if Discovery.isButtonEnabled(b) then
+          AutoPilot.lastReadyClick = now
+          AutoPilot.counts.ready = AutoPilot.counts.ready + 1
+          local ok, msg = Virtual.click(b, "ready")
+          AutoPilot.noteAction("READY: " .. tostring(msg))
+          Log.add("READY geklickt (auto): " .. tostring(msg), ok and "info" or "warn")
+          break
+        end
+      end
+    end
+
+    -- 2) Spieler-ACCEPT-Signal (Chat, sichtbare Labels oder Operator-Button)
+    local playerAccepted = Chat.playerAccepted or Manual.playerAccepted or AutoPilot.detectPlayerAccept()
+    if playerAccepted and AutoPilot.playerAcceptedAt == 0 then
+      AutoPilot.playerAcceptedAt = now
+      Log.add("AutoPilot: ACCEPT-Signal des Spielers erkannt – Bot nimmt nach "
+        .. tostring(Config.Trade.AcceptDelayMs or 1200) .. " ms an", "info")
+    end
+
+    -- 3) Bot-ACCEPT erst nach Spieler-Signal + Wartezeit (Spieler zuerst)
+    local delayMs = tonumber(Config.Trade.AcceptDelayMs) or 1200
+    if Config.Trade.AutoAccept and playerAccepted and AutoPilot.playerAcceptedAt > 0
+      and (now - AutoPilot.playerAcceptedAt) >= delayMs
+      and (now - AutoPilot.lastAcceptClick) > 2500 then
+      for _, b in ipairs(acceptBtns) do
+        if Discovery.isButtonEnabled(b) then
+          AutoPilot.lastAcceptClick = now
+          AutoPilot.counts.accept = AutoPilot.counts.accept + 1
+          local ok, msg = Virtual.click(b, "accept")
+          AutoPilot.noteAction("ACCEPT: " .. tostring(msg))
+          Log.add("ACCEPT geklickt (auto, Spieler zuerst): " .. tostring(msg), ok and "info" or "warn")
+          break
+        end
+      end
+    end
+
+    -- 4) Erfolgsdialog bestaetigen (Abschluss vor dem naechsten Trade quittieren)
+    if Config.Trade.AutoConfirmDialog and completionSeen and #completeBtns > 0
+      and (now - AutoPilot.lastDialogClick) > 2500 then
+      for _, b in ipairs(completeBtns) do
+        if Discovery.isButtonEnabled(b) then
+          AutoPilot.lastDialogClick = now
+          AutoPilot.counts.dialog = AutoPilot.counts.dialog + 1
+          local ok, msg = Virtual.click(b, "dialog")
+          AutoPilot.noteAction("Erfolgsdialog bestaetigt: " .. tostring(msg))
+          Log.add("Erfolgsdialog bestaetigt (" .. tostring(msg) .. ") – Abschluss vor naechstem Trade quittiert", ok and "info" or "warn")
+          break
+        end
+      end
+    end
+
+    -- 5) Auszahlung: gewuenschte Items im Trade-Fenster markieren
+    if tx and tx.kind == "withdrawal" and Config.Trade.AutoAddItems
+      and (#readyBtns + #acceptBtns) > 0 and not Chat.completed and not Manual.tradeDone then
+      AutoPilot.addItems(tx, now)
+    end
+  end
+
+  local function waitUntil(cond, timeoutSec, onTick)
+    local start = monoMs()
+    local limit = (tonumber(timeoutSec) or 60) * 1000
+    while true do
+      if Runtime.stop then return false, "stopped" end
+      local ok, res = pcall(cond)
+      if ok and res then return true end
+      if monoMs() - start >= limit then return false, "timeout" end
+      if onTick then pcall(onTick) end
+      sleepSec(0.25)
+    end
+  end
+
+  local function findPlayer(username)
+    if type(username) ~= "string" or username == "" then return nil end
+    local target = string.lower(username)
+    for _, p in ipairs(Players:GetPlayers()) do
+      if string.lower(p.Name) == target or string.lower(p.DisplayName) == target then return p end
+      if p.UserId > 0 and tostring(p.UserId) == tostring(username) then return p end
+    end
+    return nil
+  end
+
+  local function setPhase(phase, errMsg)
+    Runtime.lastPhase = phase
+    persistState()
+    Log.add("Phase: " .. tostring(phase) .. (errMsg and (" – " .. tostring(errMsg)) or ""), errMsg and "warn" or "info")
+    if Api.ready() then
+      spawnFn(function() Api.heartbeat("online", phase, errMsg) end)
+    end
+    Ui.refresh()
+  end
+
+  function Api.getRecordForTx(tx)
+    local tableName, id = nil, nil
+    if tx.kind == "deposit" and tx.deposit_id then tableName, id = "deposits", tx.deposit_id
+    elseif tx.kind == "withdrawal" and tx.withdrawal_id then tableName, id = "withdrawals", tx.withdrawal_id end
+    if not tableName then return nil end
+    local res = Api.select(tableName, "select=*&id=eq." .. urlEncode(id) .. "&limit=1")
+    if res.ok and type(res.data) == "table" then return res.data[1] end
+    return nil
+  end
+
+  local function submitTx(txId, before, content, after)
+    local payload = {
+      p_tx = txId,
+      p_inv_before = before or {},
+      p_trade_content = content or {},
+      p_inv_after = after or {}
+    }
+    local lastErr = nil
+    local tries = math.max(1, tonumber(Config.Bot.MaxSubmitRetries) or 4)
+    for attempt = 1, tries do
+      local res = Api.rpc("bc_tx_submit", payload)
+      if res.ok and type(res.data) == "table" then
+        return res.data
+      end
+      if res.error and tostring(res.error):find("tx_closed", 1, true) then
+        return { ok = false, closed = true, status = "closed" }
+      end
+      lastErr = res.error or ("HTTP " .. tostring(res.status))
+      Log.add("bc_tx_submit Versuch " .. attempt .. "/" .. tries .. " fehlgeschlagen: " .. tostring(lastErr), "warn")
+      sleepSec(math.min(8, 2 * attempt))
+    end
+    return { ok = false, retry_failed = true, error = lastErr }
+  end
+
+  local function snapshotTx(txId, snapType, items)
+    local payload = { p_tx = txId, p_type = snapType, p_payload = items or {} }
+    local lastErr = nil
+    for attempt = 1, 3 do
+      local res = Api.rpc("bc_tx_snapshot", payload)
+      if res.ok and type(res.data) == "table" and res.data.ok then return true end
+      if res.error and tostring(res.error):find("tx_closed", 1, true) then return false, "tx_closed" end
+      lastErr = res.error or ("HTTP " .. tostring(res.status))
+      sleepSec(attempt)
+    end
+    return false, lastErr
+  end
+
+  local function abortTx(txId, reason)
+    local res = Api.rpc("bc_tx_abort", { p_tx = txId, p_reason = reason })
+    if res.ok and type(res.data) == "table" and res.data.ok then
+      Log.add("Vorgang " .. tostring(txId) .. " freigegeben (" .. tostring(reason) .. ") – Status AUSSTEHEND", "warn")
+      return true
+    end
+    Log.add("bc_tx_abort fehlgeschlagen: " .. tostring(res.error or res.body), "error")
+    return false
+  end
+
+  local Job = { busy = false, stopRequested = false }
+
+  local function clearActive()
+    Runtime.activeTx = nil
+    Runtime.before = nil
+    Runtime.content = nil
+    Runtime.reviewTxId = nil
+    Runtime.lastPhase = "idle"
+    TradeCapture.last = nil
+    TradeCapture.source = nil
+    persistState()
+    Ui.refresh()
+  end
+
+  local function setActiveFromTx(tx, rec)
+    Runtime.activeTx = {
+      id = tx.id,
+      kind = tx.kind,
+      status = tx.status,
+      items = tx.items or {},
+      code = rec and rec.code or nil,
+      player = rec and rec.player_roblox_username or nil,
+      player_user_id = rec and rec.player_user_id or nil,
+      expires_at = rec and rec.expires_at or nil
+    }
+    persistState()
+    Ui.refresh()
+  end
+
+  -- Liest das Inventar; ohne Adapter wird der Operator im GUI gefragt (JSON)
+  local function acquireInventory(label, timeoutSec)
+    local items, src = Inventory.read()
+    if items then return items, src end
+    Ui.promptInventory(label, timeoutSec or 300)
+    Log.add("Inventar-Adapter ohne Daten (" .. tostring(label) .. ") – bitte JSON im Tab Inventar einfuegen und bestaetigen", "warn")
+    local ok = waitUntil(function() return Manual.inventoryReady end, timeoutSec or 300)
+    Manual.inventoryReady = false
+    if not ok then return nil, "kein_inventar" end
+    return Inventory.read()
+  end
+
+  local function deriveContent(kind, before, after)
+    local d = Core.diff(before, after)
+    return Core.countsToItems(kind == "deposit" and d.gained or d.lost)
+  end
+
+  -- Abschluss: 3-Wege-Abgleich + serverseitige Buchung (nie clientseitig buchen)
+  local function finalizeTx(tx, before, tradeContent, after)
+    if not before then return { ok = false, reason = "no_inventory_before" } end
+    after = after or before
+    local content = tradeContent
+    local src = "Trade-Capture"
+    if type(content) ~= "table" or #content == 0 then
+      if Core.equalCounts(Core.agg(before), Core.agg(after)) then
+        -- Keine Inventaraenderung: Inhalt = Anfrage -> Server meldet bot_inventory_mismatch
+        content = tx.items or {}
+        src = "Anfrage (keine Inventaraenderung erkannt)"
+      else
+        content = deriveContent(tx.kind, before, after)
+        src = "abgeleitet aus B->C"
+      end
+    end
+    local pre = Core.verify(tx.kind, tx.items, content, before, after)
+    Log.add(string.format("3-Wege-Abgleich (%s): A=%s | B->C gained=%d lost=%d | Ergebnis=%s%s",
+      tostring(tx.kind), src, #Core.countsToItems(pre.gained), #Core.countsToItems(pre.lost),
+      pre.ok and "OK" or ("ABWEICHUNG " .. tostring(pre.reason)),
+      ""), pre.ok and "info" or "warn")
+    Log.add("A (Inhalt): " .. fmtItems(content))
+    Log.add("B (vorher): " .. fmtItems(before))
+    Log.add("C (nachher): " .. fmtItems(after))
+
+    setPhase("submit")
+    local res = submitTx(tx.id, before, content, after)
+    if res.ok == true then
+      Log.add("Vorgang " .. tostring(tx.id) .. " ABGESCHLOSSEN und serverseitig gebucht (" .. tostring(tx.kind) .. ")", "info")
+      setPhase("completed")
+      clearActive()
+      return res
+    end
+    if res.closed then
+      local fresh = Api.getTx(tx.id)
+      Log.add("Vorgang war bereits abgeschlossen (Status: " .. tostring(fresh and fresh.status or "?") .. ")", "warn")
+      clearActive()
+      return res
+    end
+    if res.retry_failed then
+      Log.add("Buchung konnte nicht uebertragen werden (" .. tostring(res.error) .. ") – Vorgang bleibt offen und wird automatisch fortgesetzt", "error")
+      setPhase("submit_pending", res.error)
+      return res
+    end
+    -- Server hat den 3-Wege-Abgleich abgelehnt -> PRUEFUNG, keine Buchung
+    Log.add("PRUEFUNG erforderlich: " .. tostring(res.reason or "unbekannt") .. " – es wurde NICHTS gebucht", "warn")
+    setPhase("in_review", res.reason)
+    Ui.notify("Vorgang in PRUEFUNG: " .. tostring(res.reason or "Abweichung"))
+    return res
+  end
+
+  -- Wiederaufnahme eines offenen Vorgangs (nach Neustart/Rejoin/Fehler)
+  function Job.resume(tx)
+    local rec = Api.getRecordForTx(tx)
+    setActiveFromTx(tx, rec)
+    local snaps = Api.getSnapshots(tx.id)
+    local before = (type(snaps.inventory_before) == "table" and #snaps.inventory_before > 0) and snaps.inventory_before
+      or ((type(tx.inventory_before) == "table" and #tx.inventory_before > 0) and tx.inventory_before or nil)
+    local content = (type(snaps.trade_content) == "table" and #snaps.trade_content > 0) and snaps.trade_content
+      or ((type(tx.trade_content) == "table" and #tx.trade_content > 0) and tx.trade_content or nil)
+    local after = (type(snaps.inventory_after) == "table" and #snaps.inventory_after > 0) and snaps.inventory_after
+      or ((type(tx.inventory_after) == "table" and #tx.inventory_after > 0) and tx.inventory_after or nil)
+    Runtime.before = before
+    Runtime.content = content
+
+    if tx.status == "in_review" then
+      if Runtime.reviewTxId ~= tx.id then
+        Runtime.reviewTxId = tx.id
+        setPhase("in_review", tx.error)
+        Log.add("Offener Vorgang in PRUEFUNG (" .. tostring(tx.error or "Abweichung") .. ") – Bot wartet; im GUI 'Erneut pruefen' oder manuelle Klaerung", "warn")
+        Ui.notify("Vorgang in PRUEFUNG: " .. tostring(tx.error or "Abweichung"))
+      end
+      return
+    end
+
+    if not before then
+      setPhase("resume")
+      Log.add("Wiederaufnahme: kein Snapshot B vorhanden -> Trade wurde nicht begonnen, Vorgang wird freigegeben", "warn")
+      abortTx(tx.id, "resume_no_snapshot")
+      clearActive()
+      return
+    end
+
+    local cur, src = Inventory.read()
+    if not cur then
+      setPhase("resume_inventory")
+      cur, src = acquireInventory("Wiederaufnahme: aktuelles Inventar", 300)
+    end
+    if not cur then
+      Log.add("Wiederaufnahme nicht moeglich: kein Inventar verfuegbar – Vorgang bleibt offen", "error")
+      return
+    end
+
+    local changed = not Core.equalCounts(Core.agg(before), Core.agg(cur))
+    if not after and not changed and (not content or #content == 0) then
+      setPhase("resume")
+      Log.add("Wiederaufnahme: Inventar unveraendert und kein Trade-Inhalt -> Trade hat nicht stattgefunden, Vorgang wird freigegeben", "warn")
+      abortTx(tx.id, "resume_no_change")
+      clearActive()
+      return
+    end
+
+    if not content or #content == 0 then
+      content = changed and deriveContent(tx.kind, before, cur) or {}
+    end
+    finalizeTx({
+      id = tx.id, kind = tx.kind, items = tx.items or {},
+      code = Runtime.activeTx and Runtime.activeTx.code,
+      player = Runtime.activeTx and Runtime.activeTx.player
+    }, before, content, after or cur)
+  end
+
+  -- Manuelle Nachpruefung eines in_review-Vorgangs (z. B. verzoegerte Inventaraktualisierung)
+  function Job.recheckReview(txId)
+    if not Api.ready() then return end
+    local tx = txId and Api.getTx(txId) or Api.getOpenTx()
+    if not tx then Log.add("Kein offener Vorgang vorhanden", "info"); return end
+    if tx.status ~= "in_review" then
+      Log.add("Vorgang hat Status " .. tostring(tx.status) .. " – keine Nachpruefung noetig", "info")
+      return
+    end
+    spawnFn(function()
+      local snaps = Api.getSnapshots(tx.id)
+      local before = (type(snaps.inventory_before) == "table" and #snaps.inventory_before > 0) and snaps.inventory_before
+        or ((type(tx.inventory_before) == "table" and #tx.inventory_before > 0) and tx.inventory_before or nil)
+      local content = (type(snaps.trade_content) == "table" and #snaps.trade_content > 0) and snaps.trade_content
+        or ((type(tx.trade_content) == "table" and #tx.trade_content > 0) and tx.trade_content or nil)
+      if not before then
+        Log.add("Nachpruefung: kein Snapshot B vorhanden – bitte manuell im SQL pruefen", "error")
+        return
+      end
+      local cur, src = acquireInventory("Nachpruefung: aktuelles Inventar", 180)
+      if not cur then Log.add("Nachpruefung abgebrochen: kein Inventar", "error"); return end
+      if not content or #content == 0 then
+        content = Core.equalCounts(Core.agg(before), Core.agg(cur)) and {} or deriveContent(tx.kind, before, cur)
+      end
+      local rec = Api.getRecordForTx(tx)
+      setActiveFromTx(tx, rec)
+      finalizeTx({ id = tx.id, kind = tx.kind, items = tx.items or {} }, before, content, cur)
+    end)
+  end
+
+  -- Kompletter Ablauf fuer einen neu beanspruchten Vorgang
+  function Job.run(claim)
+    local tx = {
+      id = claim.transaction_id,
+      kind = claim.kind,
+      code = claim.code,
+      player = claim.player_username,
+      items = Core.normalizeList(claim.items or {}),
+      expires_at = claim.expires_at
+    }
+    resetManual()
+    Chat.codeSeen = false
+    Chat.playerAccepted = false
+    Chat.completed = false
+    Chat.cancelled = false
+    TradeCapture.last = nil
+    TradeCapture.source = nil
+    Runtime.before = nil
+    Runtime.content = nil
+    setActiveFromTx({ id = tx.id, kind = tx.kind, status = "pending", items = tx.items }, { code = tx.code, player_roblox_username = tx.player })
+    Log.add(string.format("Vorgang uebernommen: %s %s · Code %s · Spieler %s · Items: %s",
+      tostring(tx.kind), tostring(tx.id), tostring(tx.code), tostring(tx.player or "?"), fmtItems(tx.items)), "info")
+    Ui.notify("Neuer Vorgang: " .. tostring(tx.kind) .. " · Code " .. tostring(tx.code))
+
+    -- Schritt: Spieler anwesend?
+    setPhase("waiting_player")
+    local playerOk, why = waitUntil(function()
+      return findPlayer(tx.player) ~= nil or Manual.playerConfirmed
+    end, Config.Bot.PlayerTimeoutSeconds, function()
+      AutoPilot.requestTick(tx)
+    end)
+    if not playerOk then
+      Log.add("Spieler " .. tostring(tx.player) .. " nicht erschienen (" .. tostring(why) .. ")", "warn")
+      abortTx(tx.id, "player_not_joined")
+      clearActive()
+      return
+    end
+    if Manual.tradeCancelled then
+      Log.add("Vom Operator abgebrochen (ohne Trade)", "warn")
+      abortTx(tx.id, "operator_cancelled")
+      clearActive()
+      return
+    end
+
+    -- Schritt: Code bestaetigt? (Chat oder manuell im GUI)
+    if Config.Bot.RequireCode then
+      setPhase("waiting_code")
+      local codeOk, cwhy = waitUntil(function()
+        return Chat.codeSeen or Manual.codeConfirmed
+      end, Config.Bot.CodeTimeoutSeconds, function()
+        AutoPilot.requestTick(tx)
+      end)
+      if not codeOk then
+        Log.add("Trade-Code nicht bestaetigt (" .. tostring(cwhy) .. ") – Vorgang wird ohne Trade freigegeben", "warn")
+        abortTx(tx.id, "code_not_confirmed")
+        clearActive()
+        return
+      end
+    end
+    if Manual.tradeCancelled then
+      Log.add("Vom Operator abgebrochen (ohne Trade)", "warn")
+      abortTx(tx.id, "operator_cancelled")
+      clearActive()
+      return
+    end
+    Log.add("Spieler + Code bestaetigt – Inventar VOR dem Trade wird erfasst", "info")
+
+    -- Schritt: Inventar B (vorher)
+    setPhase("inventory_before")
+    local before, src = acquireInventory("Inventar VOR dem Trade", 300)
+    if not before then
+      Log.add("Kein Inventar VOR dem Trade verfuegbar – Vorgang wird freigegeben (kein Trade gestartet)", "warn")
+      abortTx(tx.id, "no_inventory_before")
+      clearActive()
+      return
+    end
+    Runtime.before = before
+    persistState()
+    local snapOk, snapErr = snapshotTx(tx.id, "inventory_before", before)
+    if not snapOk then
+      Log.add("Snapshot B fehlgeschlagen (" .. tostring(snapErr) .. ") – Vorgang wird freigegeben", "error")
+      abortTx(tx.id, "snapshot_before_failed")
+      clearActive()
+      return
+    end
+    Log.add("Inventar B gespeichert: " .. fmtItems(before), "info")
+
+    -- Schritt: Trade (READY / ACCEPT / Abschluss)
+    AutoPilot.begin(tx)
+    setPhase("trade")
+    Chat.playerAccepted = false
+    Chat.completed = false
+    Chat.cancelled = false
+    Manual.playerAccepted = false
+    Manual.tradeDone = false
+    Manual.tradeCancelled = false
+    local readyClickedAt, lastReadyClick, lastAcceptClick, lastUiPoll = 0, 0, 0, 0
+    local tradeWindowSeen = false
+
+    local function tradeTick()
+      local now = monoMs()
+      local ready = false
+      pcall(function()
+        local lp = game:GetService("Players").LocalPlayer
+        if lp and lp.Parent and game:IsLoaded() then ready = true end
+      end)
+      if not ready then
+        -- Verbindung weg: nicht abbrechen, Auto-Rejoin uebernimmt
+        return
+      end
+      if now - lastUiPoll >= 900 then
+        lastUiPoll = now
+        Chat.pollVisibleTexts()
+        local btns = TradeAssist.scan()
+        local total = #btns.ready + #btns.accept + #btns.cancel + #btns.complete
+        if total > 0 then tradeWindowSeen = true end
+        AutoPilot.tradeTick(tx)
+        lastReadyClick = AutoPilot.lastReadyClick
+        lastAcceptClick = AutoPilot.lastAcceptClick
+        if Chat.cancelled then Manual.tradeCancelled = true end
+        if Chat.completed then Manual.tradeDone = true end
+      end
+    end
+
+    local doneOk, doneWhy = waitUntil(function()
+      return Manual.tradeDone or Manual.tradeCancelled or Manual.tradePlayerLeft
+    end, Config.Bot.TradeTimeoutSeconds, tradeTick)
+
+    local tradeOutcome = "completed"
+    if Manual.tradeCancelled then tradeOutcome = "cancelled"
+    elseif not doneOk then tradeOutcome = "timeout" end
+
+    -- Schritt: Inventar C (nachher) mit Wartezeit auf Aktualisierung
+    setPhase("inventory_after")
+    local after = nil
+    local pollStart = monoMs()
+    local timeoutMs = (tonumber(Config.Bot.InventoryTimeoutSeconds) or 14) * 1000
+    while true do
+      local inv = Inventory.read()
+      if inv then
+        after = inv
+        if not Core.equalCounts(Core.agg(before), Core.agg(inv)) then break end
+      end
+      if monoMs() - pollStart >= timeoutMs then break end
+      sleepSec(0.75)
+    end
+    if not after then after = before end
+    local changed = not Core.equalCounts(Core.agg(before), Core.agg(after))
+
+    if tradeOutcome == "cancelled" and not changed then
+      -- Nachweislich kein Item bewegt -> sicher freigeben
+      abortTx(tx.id, "trade_cancelled")
+      clearActive()
+      return
+    end
+    if tradeOutcome == "timeout" and not changed then
+      -- Zeitueberschreitung ohne Inventaraenderung: PRUEFUNG statt stillem Abbruch
+      Log.add("Trade-Timeout ohne erkennbare Inventaraenderung -> Vorgang geht in PRUEFUNG", "warn")
+      finalizeTx(tx, before, {}, after)
+      return
+    end
+
+    local content = TradeCapture.last
+    if not content or #content == 0 then content = nil end
+    finalizeTx(tx, before, content, after)
+  end
+
+  function Job.manualAbort()
+    if Job.busy then
+      Manual.tradeCancelled = true
+      Log.add("Abbruch angefordert – wird ausgefuehrt, solange noch kein Trade stattgefunden hat", "warn")
+      return
+    end
+    if not Api.ready() then Log.add("Nicht angemeldet", "warn"); return end
+    spawnFn(function()
+      local tx = Api.getOpenTx()
+      if not tx then Log.add("Kein offener Vorgang vorhanden", "info"); return end
+      if tx.status == "in_review" then
+        Log.add("in_review kann nicht automatisch abgebrochen werden – bitte manuell klaeren", "warn")
+        return
+      end
+      abortTx(tx.id, "operator_cancelled")
+      clearActive()
+    end)
+  end
+
+  local function claimAndRun()
+    local claim = nil
+    if Config.Bot.ProcessDeposits then
+      local r = Api.rpc("bc_claim_next", { p_kind = "deposit" })
+      if r.ok and type(r.data) == "table" and r.data.ok == true then
+        claim = r.data
+      elseif not r.ok then
+        Log.add("bc_claim_next(deposit) fehlgeschlagen: " .. tostring(r.error), "warn")
+      end
+    end
+    if not claim and Config.Bot.ProcessWithdrawals then
+      local r = Api.rpc("bc_claim_next", { p_kind = "withdrawal" })
+      if r.ok and type(r.data) == "table" and r.data.ok == true then
+        claim = r.data
+      elseif not r.ok then
+        Log.add("bc_claim_next(withdrawal) fehlgeschlagen: " .. tostring(r.error), "warn")
+      end
+    end
+    if claim then
+      Job.run(claim)
+    end
+  end
+
+  function Job.tick()
+    if Runtime.stop or Job.busy then return end
+    if not Api.ready() then
+      Ui.setConn("nicht angemeldet", false)
+      return
+    end
+    Job.busy = true
+    local ok, err = pcall(function()
+      local open = Api.getOpenTx()
+      if open then
+        Job.resume(open)
+      elseif Config.Bot.AutoProcess then
+        claimAndRun()
+      end
+    end)
+    if not ok then
+      Log.add("Job-Fehler: " .. tostring(err), "error")
+      pcall(function() Api.heartbeat("error", Runtime.lastPhase, tostring(err)) end)
+    end
+    Job.busy = false
+    Ui.refresh()
+  end
+
+  local function startJobLoop()
+    spawnFn(function()
+      local hbLast = 0
+      while not Runtime.stop do
+        local now = monoMs()
+        if now - hbLast >= (tonumber(Config.Bot.HeartbeatSeconds) or 15) * 1000 then
+          hbLast = now
+          if Api.ready() then
+            pcall(function() Api.heartbeat("online", Runtime.lastPhase) end)
+            Ui.setConn("verbunden · " .. tostring(Api.email or Api.userId or ""), true)
+          else
+            Ui.setConn("nicht angemeldet", false)
+          end
+        end
+        pcall(Job.tick)
+        sleepSec(math.max(2, tonumber(Config.Bot.PollSeconds) or 6))
+      end
+    end)
+  end
+
+  --[[ ENDE TEIL 3 ]]
+
+  ----------------------------------------------------------------------------
+  -- 13) GUI (dunkles Panel, Tabs: Trade · Inventar · RemoteSpy · Scanner · Log · Setup)
+  ----------------------------------------------------------------------------
+  local Colors = {
+    bg = Color3.fromRGB(8, 9, 18),
+    panel = Color3.fromRGB(18, 21, 34),
+    panel2 = Color3.fromRGB(24, 27, 43),
+    line = Color3.fromRGB(44, 48, 71),
+    text = Color3.fromRGB(247, 247, 255),
+    muted = Color3.fromRGB(153, 159, 180),
+    purple = Color3.fromRGB(139, 92, 246),
+    green = Color3.fromRGB(57, 212, 158),
+    red = Color3.fromRGB(255, 107, 131),
+    gold = Color3.fromRGB(255, 209, 102),
+    blue = Color3.fromRGB(95, 125, 255)
+  }
+
+  local function setProps(inst, props)
+    if not props then return inst end
+    for k, v in pairs(props) do
+      pcall(function() inst[k] = v end)
+    end
+    return inst
+  end
+
+  local function mk(className, props, parent)
+    local inst = Instance.new(className)
+    setProps(inst, props)
+    if parent then inst.Parent = parent end
+    return inst
+  end
+
+  local function addCorner(parent, radius)
+    return mk("UICorner", { CornerRadius = UDim.new(0, radius or 8) }, parent)
+  end
+
+  local function addStroke(parent, color, thickness)
+    return mk("UIStroke", { Color = color or Colors.line, Thickness = thickness or 1 }, parent)
+  end
+
+  local UIState = {
+    built = false, currentTab = "trade", tabs = {}, frames = {},
+    spyLines = {}, spyFilter = "", logLines = {}, inventoryPrompt = nil, pendingTab = {}
+  }
+
+  local function addLabel(parent, text, textSize, color, height)
+    local l = mk("TextLabel", {
+      Size = height and UDim2.new(1, -8, 0, height) or UDim2.new(1, -8, 0, 0),
+      AutomaticSize = height and Enum.AutomaticSize.None or Enum.AutomaticSize.Y,
+      BackgroundTransparency = 1,
+      Text = tostring(text or ""),
+      TextColor3 = color or Colors.text,
+      TextSize = textSize or 13,
+      Font = Enum.Font.Gotham,
+      TextWrapped = true,
+      TextXAlignment = Enum.TextXAlignment.Left,
+      TextYAlignment = Enum.TextYAlignment.Top
+    }, parent)
+    return l
+  end
+
+  local function addBox(parent, placeholder, multiline, height)
+    local box = mk("TextBox", {
+      Size = UDim2.new(1, -8, 0, height or 30),
+      BackgroundColor3 = Colors.panel2,
+      TextColor3 = Colors.text,
+      PlaceholderColor3 = Colors.muted,
+      PlaceholderText = placeholder or "",
+      Text = "",
+      TextSize = 12,
+      Font = Enum.Font.Code,
+      ClearTextOnFocus = false,
+      MultiLine = multiline == true,
+      TextWrapped = multiline == true,
+      TextXAlignment = Enum.TextXAlignment.Left,
+      TextYAlignment = Enum.TextYAlignment.Top
+    }, parent)
+    addCorner(box, 6)
+    return box
+  end
+
+  local function addRow(parent, height)
+    local row = mk("Frame", {
+      Size = UDim2.new(1, -4, 0, height or 32),
+      BackgroundTransparency = 1
+    }, parent)
+    mk("UIListLayout", {
+      Padding = UDim.new(0, 6),
+      FillDirection = Enum.FillDirection.Horizontal,
+      SortOrder = Enum.SortOrder.LayoutOrder,
+      VerticalAlignment = Enum.VerticalAlignment.Center
+    }, row)
+    return row
+  end
+
+  local function addRowButton(row, text, width, bg, order, callback)
+    local b = mk("TextButton", {
+      Size = UDim2.new(0, width or 150, 1, 0),
+      BackgroundColor3 = bg or Colors.panel2,
+      TextColor3 = Colors.text,
+      Text = tostring(text),
+      TextSize = 12,
+      Font = Enum.Font.Gotham,
+      AutoButtonColor = true,
+      LayoutOrder = order or 1,
+      BorderSizePixel = 0
+    }, row)
+    addCorner(b, 7)
+    addStroke(b, Colors.line, 1)
+    if callback then
+      b.MouseButton1Click:Connect(function()
+        local ok, err = pcall(callback)
+        if not ok then Log.add("UI-Fehler: " .. tostring(err), "error") end
+      end)
+    end
+    return b
+  end
+
+  local function makeScroller(parent)
+    local sf = mk("ScrollingFrame", {
+      Size = UDim2.new(1, 0, 1, 0),
+      BackgroundTransparency = 1,
+      BorderSizePixel = 0,
+      CanvasSize = UDim2.new(0, 0, 0, 0),
+      AutomaticCanvasSize = Enum.AutomaticSize.Y,
+      ScrollBarThickness = 4,
+      ScrollBarImageColor3 = Colors.line
+    }, parent)
+    mk("UIListLayout", {
+      Padding = UDim.new(0, 6),
+      SortOrder = Enum.SortOrder.LayoutOrder
+    }, sf)
+    mk("UIPadding", {
+      PaddingLeft = UDim.new(0, 10),
+      PaddingRight = UDim.new(0, 10),
+      PaddingTop = UDim.new(0, 8),
+      PaddingBottom = UDim.new(0, 60)
+    }, sf)
+    return sf
+  end
+
+  local UiEls = {}
+
+  local function selectTab(name)
+    if not UIState.frames[name] then return end
+    UIState.currentTab = name
+    for n, f in pairs(UIState.frames) do
+      f.Visible = (n == name)
+    end
+    for n, b in pairs(UIState.tabs) do
+      pcall(function()
+        b.BackgroundColor3 = (n == name) and Colors.purple or Colors.panel2
+      end)
+    end
+  end
+
+  local function buildGui()
+    if UIState.built then return end
+    local guiParent = nil
+    if type(gethui) == "function" then
+      local ok, h = pcall(gethui)
+      if ok and h then guiParent = h end
+    end
+    if not guiParent then
+      local ok, cg = pcall(function() return game:GetService("CoreGui") end)
+      if ok and cg then guiParent = cg end
+    end
+    if not guiParent then guiParent = Players.LocalPlayer:WaitForChild("PlayerGui") end
+
+    local old = guiParent:FindFirstChild("BloxyCentralBot")
+    if old then pcall(function() old:Destroy() end) end
+
+    local gui = mk("ScreenGui", {
+      Name = "BloxyCentralBot",
+      ResetOnSpawn = false,
+      DisplayOrder = 999,
+      IgnoreGuiInset = true
+    }, guiParent)
+    UiRef.screenGui = gui
+
+    local main = mk("Frame", {
+      Name = "Main",
+      Size = UDim2.new(0, 700, 0, 520),
+      Position = UDim2.new(0.5, 0, 0.46, 0),
+      AnchorPoint = Vector2.new(0.5, 0.5),
+      BackgroundColor3 = Colors.panel,
+      BorderSizePixel = 0
+    }, gui)
+    addCorner(main, 14)
+    addStroke(main, Colors.line, 1)
+    UiEls.main = main
+
+    -- Kopfzeile (ziehbar)
+    local header = mk("Frame", {
+      Name = "Header",
+      Size = UDim2.new(1, 0, 0, 42),
+      BackgroundColor3 = Colors.bg,
+      BorderSizePixel = 0
+    }, main)
+    addCorner(header, 14)
+    mk("TextLabel", {
+      Size = UDim2.new(0, 210, 1, 0), Position = UDim2.new(0, 14, 0, 0),
+      BackgroundTransparency = 1, Text = "BloxyCentral · PS99 Bot", TextColor3 = Colors.text,
+      TextSize = 15, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left
+    }, header)
+    UiEls.connDot = mk("Frame", {
+      Size = UDim2.new(0, 9, 0, 9), Position = UDim2.new(0, 222, 0.5, -5),
+      BackgroundColor3 = Colors.red, BorderSizePixel = 0
+    }, header)
+    addCorner(UiEls.connDot, 5)
+    UiEls.connLabel = mk("TextLabel", {
+      Size = UDim2.new(0, 300, 1, 0), Position = UDim2.new(0, 238, 0, 0),
+      BackgroundTransparency = 1, Text = "nicht angemeldet", TextColor3 = Colors.muted,
+      TextSize = 12, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left
+    }, header)
+    local minBtn = mk("TextButton", {
+      Size = UDim2.new(0, 30, 0, 26), Position = UDim2.new(1, -72, 0.5, -13),
+      BackgroundColor3 = Colors.panel2, Text = "–", TextColor3 = Colors.text,
+      TextSize = 16, Font = Enum.Font.GothamBold, BorderSizePixel = 0
+    }, header)
+    addCorner(minBtn, 6)
+    local floatBtn = mk("TextButton", {
+      Name = "FloatButton",
+      Size = UDim2.new(0, 46, 0, 46), Position = UDim2.new(0.5, 0, 0.46, 0),
+      BackgroundColor3 = Colors.purple, Text = "BC", TextColor3 = Colors.text,
+      TextSize = 16, Font = Enum.Font.GothamBold, Visible = false, BorderSizePixel = 0
+    }, gui)
+    addCorner(floatBtn, 23)
+    minBtn.MouseButton1Click:Connect(function()
+      main.Visible = false
+      floatBtn.Visible = true
+    end)
+    floatBtn.MouseButton1Click:Connect(function()
+      main.Visible = true
+      floatBtn.Visible = false
+    end)
+
+    local dragStart, startPos, dragging = nil, nil, false
+    header.InputBegan:Connect(function(input)
+      if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = main.Position
+        input.Changed:Connect(function()
+          if dragging and input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+        input.Ended:Connect(function() dragging = false end)
+      end
+    end)
+    RunService.RenderStepped:Connect(function()
+      if dragging and dragStart then
+        local ok, delta = pcall(function()
+          local mouse = Players.LocalPlayer:GetMouse()
+          return mouse.X - dragStart.X, mouse.Y - dragStart.Y
+        end)
+        if ok then
+          -- Mausposition relativ zum Startpunkt ueber UserInputService
+        end
+      end
+    end)
+
+    -- Tabs
+    local tabBar = mk("Frame", {
+      Size = UDim2.new(1, -20, 0, 34), Position = UDim2.new(0, 10, 0, 46),
+      BackgroundTransparency = 1
+    }, main)
+    mk("UIListLayout", {
+      Padding = UDim.new(0, 5), FillDirection = Enum.FillDirection.Horizontal,
+      SortOrder = Enum.SortOrder.LayoutOrder, VerticalAlignment = Enum.VerticalAlignment.Center
+    }, tabBar)
+
+    local content = mk("Frame", {
+      Size = UDim2.new(1, -16, 1, -88), Position = UDim2.new(0, 8, 0, 84),
+      BackgroundColor3 = Colors.bg, BorderSizePixel = 0
+    }, main)
+    addCorner(content, 10)
+    addStroke(content, Colors.line, 1)
+
+    local tabDefs = {
+      { "trade", "Trade" }, { "inventar", "Inventar" }, { "auto", "Auto" }, { "spy", "RemoteSpy" },
+      { "scanner", "Scanner" }, { "log", "Log" }, { "setup", "Setup" }
+    }
+    for i, def in ipairs(tabDefs) do
+      local name, title = def[1], def[2]
+      local b = mk("TextButton", {
+        Size = UDim2.new(0, 86, 0, 28), BackgroundColor3 = Colors.panel2, Text = title,
+        TextColor3 = Colors.text, TextSize = 12, Font = Enum.Font.Gotham,
+        LayoutOrder = i, BorderSizePixel = 0
+      }, tabBar)
+      addCorner(b, 7)
+      UIState.tabs[name] = b
+      local frame = makeScroller(content)
+      frame.Visible = false
+      UIState.frames[name] = frame
+      b.MouseButton1Click:Connect(function() selectTab(name) end)
+    end
+
+    --------------------------------------------------------------------------
+    -- TAB TRADE
+    --------------------------------------------------------------------------
+    local trade = UIState.frames.trade
+    addLabel(trade, "Aktueller Vorgang", 14, Colors.text, 22)
+    UiEls.lblTx = addLabel(trade, "Kein aktiver Vorgang.", 12, Colors.text)
+    UiEls.lblPhase = addLabel(trade, "Phase: idle", 12, Colors.gold)
+    UiEls.lblHint = addLabel(trade,
+      "Ablauf: Spieler joint Bot-Account -> Code im Chat oder manuell bestaetigen -> Inventar B (vorher) -> Trade (READY, Spieler ACCEPT zuerst, dann Bot) -> Inventar C (nachher) -> 3-Wege-Abgleich -> serverseitige Buchung. Bei jeder Abweichung: PRUEFUNG, keine Buchung.",
+      11, Colors.muted)
+    local rowT1 = addRow(trade, 30)
+    addRowButton(rowT1, "Spieler bestaetigt", 150, Colors.panel2, 1, function()
+      Manual.playerConfirmed = true; Log.add("Manuell: Spieler bestaetigt", "info"); Ui.refresh()
+    end)
+    addRowButton(rowT1, "Code bestaetigt", 150, Colors.panel2, 2, function()
+      Manual.codeConfirmed = true; Log.add("Manuell: Code bestaetigt", "info"); Ui.refresh()
+    end)
+    addRowButton(rowT1, "Spieler hat ACCEPT geklickt", 200, Colors.panel2, 3, function()
+      Manual.playerAccepted = true; Log.add("Manuell: Spieler hat ACCEPT geklickt (Bot darf danach annehmen)", "info"); Ui.refresh()
+    end)
+    local rowT2 = addRow(trade, 30)
+    addRowButton(rowT2, "READY klicken (Bot)", 150, Colors.panel2, 1, function()
+      local ok, msg = TradeAssist.clickFirst("ready"); Log.add("READY klicken: " .. tostring(msg), ok and "info" or "warn")
+    end)
+    addRowButton(rowT2, "ACCEPT klicken (Bot)", 150, Colors.panel2, 2, function()
+      local ok, msg = TradeAssist.clickFirst("accept"); Log.add("ACCEPT klicken: " .. tostring(msg), ok and "info" or "warn")
+    end)
+    addRowButton(rowT2, "Trade-Assist prüfen", 150, Colors.panel2, 3, function()
+      local btns = TradeAssist.scan()
+      Log.add(string.format("Trade-UI: Fenster=%s · Ready=%d · Accept=%d · Cancel=%d",
+        tostring(TradeAssist.hasTradeWindow()), #btns.ready, #btns.accept, #btns.cancel), "info")
+    end)
+    local rowT3 = addRow(trade, 30)
+    addRowButton(rowT3, "Trade abgeschlossen", 170, Color3.fromRGB(21, 61, 49), 1, function()
+      Manual.tradeDone = true; Log.add("Manuell: Trade abgeschlossen – Inventar wird gleich gelesen", "info")
+    end)
+    addRowButton(rowT3, "Trade abgebrochen", 150, Color3.fromRGB(70, 30, 38), 2, function()
+      Manual.tradeCancelled = true; Log.add("Manuell: Trade abgebrochen", "warn")
+    end)
+    addRowButton(rowT3, "Vorgang freigeben (ohne Trade)", 210, Colors.panel2, 3, function()
+      Job.manualAbort()
+    end)
+    local rowT4 = addRow(trade, 30)
+    addRowButton(rowT4, "Erneut pruefen (in_review)", 190, Colors.panel2, 1, function()
+      Job.recheckReview(Runtime.activeTx and Runtime.activeTx.id or nil)
+    end)
+    addRowButton(rowT4, "Trade-Inhalt aus Spy", 170, Colors.panel2, 2, function()
+      if TradeCapture.last and #TradeCapture.last > 0 then
+        Log.add("Trade-Capture (" .. tostring(TradeCapture.source) .. "): " .. fmtItems(TradeCapture.last), "info")
+      else
+        Log.add("Kein Trade-Capture vorhanden", "info")
+      end
+    end)
+    addRowButton(rowT4, "Status aktualisieren", 160, Colors.panel2, 3, function() Ui.refresh() end)
+    UiEls.lblTradeCapture = addLabel(trade, "Trade-Capture: —", 11, Colors.muted)
+
+    --------------------------------------------------------------------------
+    -- TAB INVENTAR
+    --------------------------------------------------------------------------
+    local inv = UIState.frames.inventar
+    addLabel(inv, "Bot-Inventar (Snapshot-Quelle)", 14, Colors.text, 22)
+    UiEls.lblInvPrompt = addLabel(inv, "Kein Inventar angefordert.", 12, Colors.gold)
+    UiEls.lblInvInfo = addLabel(inv, "Quelle: —", 12, Colors.text)
+    UiEls.lblGemsInv = addLabel(inv, "Gems (Spielanzeige): —", 12, Colors.text)
+    local rowI1 = addRow(inv, 30)
+    addRowButton(rowI1, "Jetzt lesen", 130, Colors.panel2, 1, function()
+      local items, src = Inventory.read()
+      if items then Log.add("Inventar (" .. tostring(src) .. ", " .. #items .. " Eintraege): " .. fmtItems(items), "info")
+      else Log.add("Inventar-Adapter liefert nichts (BC_GetInventory / Spy-Capture / manuelles JSON)", "warn") end
+      Ui.refresh()
+    end)
+    addRowButton(rowI1, "Manuelles Inventar loeschen", 230, Colors.panel2, 2, function()
+      Inventory.clearManual(); Manual.inventoryReady = false
+      Log.add("Manuelles Inventar geloescht", "info"); Ui.refresh()
+    end)
+    addLabel(inv, "Manuelles Inventar (JSON-Array, z. B. [{\"item_name\":\"Huge Cat\",\"variant\":\"Normal\",\"quantity\":1}]). Wird nur fuer B/C-Snapshots genutzt; die Buchung prueft immer der Server:", 11, Colors.muted)
+    UiEls.jsonBox = addBox(inv, "JSON hier einfuegen ...", true, 110)
+    local rowI2 = addRow(inv, 30)
+    addRowButton(rowI2, "JSON als Inventar uebernehmen", 250, Colors.purple, 1, function()
+      local ok, msg = Inventory.setManualFromJson(UiEls.jsonBox.Text)
+      if ok then
+        Manual.inventoryReady = true
+        Log.add("Manuell: " .. tostring(msg), "info")
+        UIState.inventoryPrompt = nil
+        UiEls.jsonBox.Text = ""
+      else
+        Log.add("Manuell: " .. tostring(msg), "warn")
+      end
+      Ui.refresh()
+    end)
+    addLabel(inv, "Auto-Adapter: (1) globale Funktion BC_GetInventory() falls vorhanden, (2) zuletzt von RemoteSpy empfangene Item-Liste. Optional kann ein eigenes Inventar-Script BC_GetInventory bereitstellen.", 11, Colors.muted)
+
+    --------------------------------------------------------------------------
+    -- TAB AUTO (Discovery + AutoPilot + Gems)
+    --------------------------------------------------------------------------
+    local autoTab = UIState.frames.auto
+    addLabel(autoTab, "Auto-Erkennung im Spiel (Remotes · Buttons · Inventar)", 14, Colors.text, 22)
+    UiEls.lblAutoSummary = addLabel(autoTab, Discovery.summary, 11, Colors.gold)
+    UiEls.lblAutoStatus = addLabel(autoTab, "AutoPilot: —", 11, Colors.text)
+    UiEls.lblGems = addLabel(autoTab, "Gems (Spielanzeige): —", 12, Colors.text)
+    local rowA1 = addRow(autoTab, 30)
+    addRowButton(rowA1, "Jetzt scannen", 120, Colors.purple, 1, function()
+      Discovery.scan()
+      Log.add("Discovery: " .. Discovery.summary, "info")
+      Ui.refresh()
+    end)
+    addRowButton(rowA1, "Gems lesen", 100, Colors.panel2, 2, function()
+      Gems.read()
+      Log.add("Gems (Spielanzeige): " .. tostring(Gems.text) .. " · " .. tostring(Gems.path), "info")
+      Ui.refresh()
+    end)
+    UiEls.btnAr = addRowButton(rowA1, "Auto-READY: AN", 130, Colors.panel2, 3, function()
+      Config.Trade.AutoReady = not Config.Trade.AutoReady
+      Log.add("Auto-READY " .. (Config.Trade.AutoReady and "AN" or "AUS"), "info")
+      Ui.refresh()
+    end)
+    local rowA2 = addRow(autoTab, 30)
+    UiEls.btnAa = addRowButton(rowA2, "Auto-ACCEPT: AN", 140, Colors.panel2, 1, function()
+      Config.Trade.AutoAccept = not Config.Trade.AutoAccept
+      Log.add("Auto-ACCEPT " .. (Config.Trade.AutoAccept and "AN" or "AUS"), "info")
+      Ui.refresh()
+    end)
+    UiEls.btnAddItems = addRowButton(rowA2, "Auto-Items: AN", 120, Colors.panel2, 2, function()
+      Config.Trade.AutoAddItems = not Config.Trade.AutoAddItems
+      Log.add("Auto-Items (Auszahlung) " .. (Config.Trade.AutoAddItems and "AN" or "AUS"), "info")
+      Ui.refresh()
+    end)
+    UiEls.btnDialog = addRowButton(rowA2, "Dialog: AN", 110, Colors.panel2, 3, function()
+      Config.Trade.AutoConfirmDialog = not Config.Trade.AutoConfirmDialog
+      Ui.refresh()
+    end)
+    local rowA3 = addRow(autoTab, 30)
+    UiEls.btnProbe = addRowButton(rowA3, "Inventar-Probe: AN", 170, Colors.panel2, 1, function()
+      Config.Discovery.ProbeInventoryRemotes = not Config.Discovery.ProbeInventoryRemotes
+      Ui.refresh()
+    end)
+    UiEls.btnScanAuto = addRowButton(rowA3, "Auto-Scan: AN", 130, Colors.panel2, 2, function()
+      Config.Discovery.AutoScan = not Config.Discovery.AutoScan
+      Ui.refresh()
+    end)
+    addRowButton(rowA3, "Speichern", 90, Colors.green, 3, function()
+      saveConfig()
+      Log.add("Einstellungen gespeichert (" .. CONFIG_FILE .. ")", "info")
+    end)
+    addLabel(autoTab, "Gefundene Remotes (Kategorien trade/accept/ready/inventory/gems/deposit/gift):", 11, Colors.muted)
+    UiEls.lblAutoRemotes = addLabel(autoTab, "(noch nicht gescannt)", 10, Colors.text)
+    pcall(function() UiEls.lblAutoRemotes.Font = Enum.Font.Code end)
+    addLabel(autoTab, "Gefundene sichtbare Buttons (Klassifikation):", 11, Colors.muted)
+    UiEls.lblAutoButtons = addLabel(autoTab, "(noch nicht gescannt)", 10, Colors.text)
+    pcall(function() UiEls.lblAutoButtons.Font = Enum.Font.Code end)
+    addLabel(autoTab, "Hinweis: Discovery liest nur Namen/Struktur und fuehrt keine Aktions-Remotes aus. Die Inventar-Probe ruft ausschliesslich lesende Get*-RemoteFunctions ohne Aktionsbegriffe auf (max. 1x/60s je Remote). Klicks laufen ueber firesignal -> getconnections -> Maus-Fallback. Buchungen bleiben serverseitig.", 11, Colors.muted)
+
+    --------------------------------------------------------------------------
+    -- TAB REMOTESPY
+    --------------------------------------------------------------------------
+    local spy = UIState.frames.spy
+    addLabel(spy, "RemoteSpy (nur Beobachtung, ruft keine Remotes auf)", 14, Colors.text, 22)
+    local rowS1 = addRow(spy, 30)
+    UiEls.btnSpy = addRowButton(rowS1, "Spy: AN", 110, Colors.panel2, 1, function()
+      Spy.enabled = not Spy.enabled
+      if Spy.enabled and not Spy.installed then Spy.install() end
+      Log.add("RemoteSpy " .. (Spy.enabled and "aktiviert" or "deaktiviert"), "info")
+      Ui.refresh()
+    end)
+    addRowButton(rowS1, "Leeren", 80, Colors.panel2, 2, function()
+      Spy.entries = {}; UIState.spyLines = {}; Ui.refreshSpy()
+    end)
+    UiEls.spyFilter = addBox(spy, "Filter (Remote-Name / Methode) ...", false, 28)
+    UiEls.spyFilter.Changed:Connect(function(prop)
+      if prop == "Text" then
+        UIState.spyFilter = string.lower(UiEls.spyFilter.Text or "")
+        Ui.refreshSpy()
+      end
+    end)
+    UiEls.lblSpy = addLabel(spy, "(keine Aufzeichnungen)", 10, Colors.muted)
+    pcall(function() UiEls.lblSpy.Font = Enum.Font.Code end)
+
+    --------------------------------------------------------------------------
+    -- TAB SCANNER
+    --------------------------------------------------------------------------
+    local sc = UIState.frames.scanner
+    addLabel(sc, "Backdoor-/Payload-Scanner (statisch, rein lesend)", 14, Colors.text, 22)
+    UiEls.lblScanSummary = addLabel(sc, Scanner.lastSummary, 12, Colors.gold)
+    local rowSc = addRow(sc, 30)
+    addRowButton(rowSc, "Scan starten", 130, Colors.purple, 1, function()
+      if Scanner.running then Log.add("Scanner laeuft bereits", "info"); return end
+      Log.add("Scanner gestartet ...", "info")
+      UiEls.lblScanSummary.Text = "Scan laeuft ..."
+      Scanner.run(function() Ui.refreshScan() end)
+    end)
+    addRowButton(rowSc, "Ergebnisse leeren", 150, Colors.panel2, 2, function()
+      Scanner.results = {}; Ui.refreshScan()
+    end)
+    addLabel(sc, "Hinweis: Treffer sind Pruefhinweise, keine automatische Bewertung. Es wird kein Code ausgefuehrt und kein Remote aufgerufen.", 11, Colors.muted)
+    UiEls.lblScan = addLabel(sc, "(noch keine Ergebnisse)", 11, Colors.text)
+    pcall(function() UiEls.lblScan.Font = Enum.Font.Code end)
+
+    --------------------------------------------------------------------------
+    -- TAB LOG
+    --------------------------------------------------------------------------
+    local logTab = UIState.frames.log
+    addLabel(logTab, "Protokoll (Verbindung, Phasen, Fehler)", 14, Colors.text, 22)
+    local rowL = addRow(logTab, 30)
+    addRowButton(rowL, "Log leeren", 110, Colors.panel2, 1, function()
+      UIState.logLines = {}; UiEls.lblLog.Text = "(leer)"
+    end)
+    UiEls.lblLog = addLabel(logTab, "(leer)", 11, Colors.muted)
+    pcall(function() UiEls.lblLog.Font = Enum.Font.Code end)
+
+    --------------------------------------------------------------------------
+    -- TAB SETUP
+    --------------------------------------------------------------------------
+    local setup = UIState.frames.setup
+    addLabel(setup, "Bot-Login (Supabase Auth, NUR Bot-Account)", 14, Colors.text, 22)
+    addLabel(setup, "E-Mail:", 11, Colors.muted, 16)
+    UiEls.emailBox = addBox(setup, "bot@example.com", false, 28)
+    if Config.Supabase.Email and Config.Supabase.Email ~= "" then UiEls.emailBox.Text = Config.Supabase.Email end
+    addLabel(setup, "Passwort (wird nicht gespeichert):", 11, Colors.muted, 16)
+    UiEls.pwBox = addBox(setup, "Passwort", false, 28)
+    local rowSet0 = addRow(setup, 30)
+    addRowButton(rowSet0, "Einloggen", 120, Colors.purple, 1, function()
+      local email = string.gsub(tostring(UiEls.emailBox.Text or ""), "^%s+", ""):gsub("%s+$", "")
+      local pw = tostring(UiEls.pwBox.Text or "")
+      if email == "" or pw == "" then
+        Log.add("Bitte E-Mail und Passwort eingeben", "warn")
+        return
+      end
+      UiEls.authStatus.Text = "Anmeldung laeuft ..."
+      spawnFn(function()
+        local ok, msg = Api.login(email, pw)
+        if ok then
+          Config.Supabase.Email = email
+          saveConfig()
+          UiEls.pwBox.Text = ""
+          Log.add("Login erfolgreich: " .. tostring(msg), "info")
+          Ui.setConn("verbunden · " .. email, true)
+          pcall(function() Api.heartbeat("online", "idle") end)
+        else
+          Log.add("Login fehlgeschlagen: " .. tostring(msg), "error")
+        end
+        UiEls.authStatus.Text = tostring(msg)
+        Ui.refresh()
+      end)
+    end)
+    addRowButton(rowSet0, "Session aktualisieren", 180, Colors.panel2, 2, function()
+      spawnFn(function()
+        local ok = Api.refresh()
+        Log.add(ok and "Session aktualisiert" or "Session konnte nicht aktualisiert werden", ok and "info" or "warn")
+        Ui.refresh()
+      end)
+    end)
+    UiEls.authStatus = addLabel(setup, "Nicht angemeldet", 12, Colors.gold)
+
+    addLabel(setup, "Funktionen (getrennt schaltbar)", 14, Colors.text, 22)
+    local rowSet1 = addRow(setup, 30)
+    UiEls.btnAuto = addRowButton(rowSet1, "Auto-Verarbeitung: AN", 160, Colors.panel2, 1, function()
+      Config.Bot.AutoProcess = not Config.Bot.AutoProcess; Ui.refresh()
+    end)
+    UiEls.btnDep = addRowButton(rowSet1, "Einzahlungen: AN", 140, Colors.panel2, 2, function()
+      Config.Bot.ProcessDeposits = not Config.Bot.ProcessDeposits; Ui.refresh()
+    end)
+    UiEls.btnWdr = addRowButton(rowSet1, "Auszahlungen: AN", 140, Colors.panel2, 3, function()
+      Config.Bot.ProcessWithdrawals = not Config.Bot.ProcessWithdrawals; Ui.refresh()
+    end)
+    local rowSet2 = addRow(setup, 30)
+    UiEls.btnCodeReq = addRowButton(rowSet2, "Code-Pflicht: AN", 145, Colors.panel2, 1, function()
+      Config.Bot.RequireCode = not Config.Bot.RequireCode; Ui.refresh()
+    end)
+    UiEls.btnAntiAfk = addRowButton(rowSet2, "Anti-AFK: AN", 130, Colors.panel2, 2, function()
+      Config.AntiAFK.Enabled = not Config.AntiAFK.Enabled; Ui.refresh()
+      Log.add("Anti-AFK " .. (Config.AntiAFK.Enabled and "AN" or "AUS"), "info")
+    end)
+    UiEls.btnRejoin = addRowButton(rowSet2, "Auto-Rejoin: AN", 140, Colors.panel2, 3, function()
+      Config.AutoRejoin.Enabled = not Config.AutoRejoin.Enabled; Ui.refresh()
+      Log.add("Auto-Rejoin " .. (Config.AutoRejoin.Enabled and "AN" or "AUS"), "info")
+    end)
+    local rowSet3 = addRow(setup, 30)
+    UiEls.btnMode = addRowButton(rowSet3, "Trade-Modus: auto", 160, Colors.panel2, 1, function()
+      Config.Trade.Mode = (Config.Trade.Mode == "auto") and "assist" or "auto"
+      if Config.Trade.Mode == "auto" then
+        Config.Trade.AutoReady = true
+        Config.Trade.AutoAccept = true
+      else
+        Config.Trade.AutoReady = false
+        Config.Trade.AutoAccept = false
+      end
+      Ui.refresh()
+      Log.add("Trade-Modus: " .. Config.Trade.Mode .. " (Auto nur mit Spieler-ACCEPT-Signal)", "info")
+    end)
+    UiEls.btnSpyCfg = addRowButton(rowSet3, "RemoteSpy: AN", 130, Colors.panel2, 2, function()
+      Config.RemoteSpy.Enabled = not Config.RemoteSpy.Enabled
+      Spy.enabled = Config.RemoteSpy.Enabled
+      Ui.refresh()
+    end)
+    addRowButton(rowSet3, "Einstellungen speichern", 190, Colors.green, 3, function()
+      saveConfig()
+      Log.add("Einstellungen gespeichert (" .. CONFIG_FILE .. ")", "info")
+    end)
+    addLabel(setup, "Hinweis: Passwoerter werden nie gespeichert. Gespeichert werden nur Refresh-Token (Session-Datei) und Einstellungen im Executor-Arbeitsverzeichnis. Trade-Modus 'auto' klickt READY/ACCEPT nur, wenn die UI erkannt wird UND ein Spieler-ACCEPT-Signal vorliegt; andernfalls assistiert der Operator ueber die Trade-Buttons.", 11, Colors.muted)
+    addLabel(setup, "Supabase: " .. tostring(Config.Supabase.Url), 10, Colors.muted)
+
+    --------------------------------------------------------------------------
+    -- Hilfsfunktionen der GUI
+    --------------------------------------------------------------------------
+    function Ui.refreshSpy()
+      local lines = {}
+      local total = 0
+      for _, line in ipairs(Spy.entries) do
+        if UIState.spyFilter == "" or string.lower(line):find(UIState.spyFilter, 1, true) then
+          total = total + 1
+          lines[#lines + 1] = line
+        end
+      end
+      local startAt = math.max(1, #lines - 89)
+      local shown = {}
+      for i = startAt, #lines do shown[#shown + 1] = lines[i] end
+      UiEls.lblSpy.Text = #shown > 0 and table.concat(shown, "\n") or "(keine Aufzeichnungen)"
+    end
+
+    function Ui.refreshScan()
+      UiEls.lblScanSummary.Text = Scanner.lastSummary
+      local rank = { HOCH = 1, MITTEL = 2, NIEDRIG = 3 }
+      local list = {}
+      for _, r in ipairs(Scanner.results) do list[#list + 1] = r end
+      table.sort(list, function(a, b)
+        local ra, rb = rank[a.severity] or 9, rank[b.severity] or 9
+        if ra == rb then return tostring(a.path) < tostring(b.path) end
+        return ra < rb
+      end)
+      local lines = {}
+      for i = 1, math.min(#list, 120) do
+        local r = list[i]
+        lines[#lines + 1] = string.format("[%s] %s · %s\n    %s", r.severity, r.kind, tostring(r.path), tostring(r.detail))
+      end
+      if #list > 120 then lines[#lines + 1] = string.format("... %d weitere Treffer", #list - 120) end
+      UiEls.lblScan.Text = #lines > 0 and table.concat(lines, "\n") or "(keine Treffer)"
+    end
+
+    local function toggleText(on, label)
+      return tostring(label) .. ": " .. (on and "AN" or "AUS")
+    end
+
+    function Ui.refresh()
+      if not UIState.built then return end
+      pcall(function()
+        local tx = Runtime.activeTx
+        if tx then
+          UiEls.lblTx.Text = string.format(
+            "Vorgang: %s · %s\nStatus: %s · Phase: %s\nCode: %s · Spieler: %s\nItems: %s",
+            tostring(tx.kind), tostring(tx.id), tostring(tx.status or "—"), tostring(Runtime.lastPhase),
+            tostring(tx.code or "—"), tostring(tx.player or "—"), fmtItems(tx.items))
+        else
+          UiEls.lblTx.Text = "Kein aktiver Vorgang.\nPhase: " .. tostring(Runtime.lastPhase) ..
+            (Runtime.reviewTxId and ("\nACHTUNG: Vorgang " .. tostring(Runtime.reviewTxId) .. " ist in PRUEFUNG und blockiert neue Vorgaenge.") or "")
+        end
+        UiEls.lblPhase.Text = "Phase: " .. tostring(Runtime.lastPhase) .. " · Verbindung: " ..
+          ((type(Api.userId) == "string" and Api.userId ~= "") and "angemeldet" or "nicht angemeldet")
+        if UIState.inventoryPrompt then
+          UiEls.lblInvPrompt.Text = "BENOETIGT: " .. tostring(UIState.inventoryPrompt) .. " – JSON einfuegen und uebernehmen"
+        else
+          UiEls.lblInvPrompt.Text = "Kein Inventar angefordert."
+        end
+        local items = Inventory.manual or Inventory.capture
+        UiEls.lblInvInfo.Text = "Quelle: " .. tostring(Inventory.lastSource) .. " · Eintraege: " ..
+          (items and #items or 0) .. (items and ("\n" .. fmtItems(items):sub(1, 500)) or "")
+        UiEls.lblTradeCapture.Text = "Trade-Capture: " ..
+          ((TradeCapture.last and #TradeCapture.last > 0) and (tostring(TradeCapture.source) .. " · " .. fmtItems(TradeCapture.last)) or "—")
+        UiEls.btnSpy.Text = "Spy: " .. ((Spy.enabled and Spy.installed) and "AN" or (Spy.enabled and "AN (Hook fehlt)" or "AUS"))
+        UiEls.btnAuto.Text = toggleText(Config.Bot.AutoProcess, "Auto-Verarbeitung")
+        UiEls.btnDep.Text = toggleText(Config.Bot.ProcessDeposits, "Einzahlungen")
+        UiEls.btnWdr.Text = toggleText(Config.Bot.ProcessWithdrawals, "Auszahlungen")
+        UiEls.btnCodeReq.Text = toggleText(Config.Bot.RequireCode, "Code-Pflicht")
+        UiEls.btnAntiAfk.Text = toggleText(Config.AntiAFK.Enabled, "Anti-AFK")
+        UiEls.btnRejoin.Text = toggleText(Config.AutoRejoin.Enabled, "Auto-Rejoin")
+        UiEls.btnMode.Text = "Trade-Modus: " .. tostring(Config.Trade.Mode)
+        UiEls.btnSpyCfg.Text = toggleText(Config.RemoteSpy.Enabled, "RemoteSpy")
+        local function clockOf(sec)
+          if type(sec) ~= "number" or sec <= 0 then return "—" end
+          local okD, s = pcall(os.date, "%H:%M:%S", sec)
+          return okD and s or "—"
+        end
+        UiEls.lblGemsInv.Text = "Gems (Spielanzeige): " .. tostring(Gems.text) ..
+          (Gems.value and (" · Wert " .. tostring(Gems.value)) or "") .. " · gelesen " .. clockOf(Gems.updatedAt)
+        if UiEls.lblGems then
+          UiEls.lblGems.Text = "Gems (Spielanzeige): " .. tostring(Gems.text) .. " · gelesen " .. clockOf(Gems.updatedAt) ..
+            "\nPfad: " .. tostring(Gems.path)
+        end
+        if UiEls.lblAutoSummary then
+          local vm = Virtual.methods()
+          local c = AutoPilot.counts
+          UiEls.lblAutoSummary.Text = Discovery.summary .. "\nStand: " .. clockOf(Discovery.lastScanAt) ..
+            " · Scans: " .. tostring(Discovery.scanCount) .. " · Descendants: " .. tostring(Discovery.scannedDescendants) ..
+            string.format(" · Klick: firesignal=%s getconnections=%s mouse=%s", tostring(vm.firesignal), tostring(vm.connections), tostring(vm.mouse))
+          UiEls.lblAutoStatus.Text = string.format("AutoPilot: %s\nZaehler: READY=%d ACCEPT=%d Anfrage=%d Dialog=%d Items=%d · Spieler-ACCEPT-Signal: %s · Letzte Klickmethode: %s",
+            tostring(AutoPilot.lastAction), c.ready, c.accept, c.request, c.dialog, c.items,
+            AutoPilot.playerAcceptedAt > 0 and "ja" or "nein", tostring(Virtual.lastMethod or "—"))
+          UiEls.btnAr.Text = toggleText(Config.Trade.AutoReady, "Auto-READY")
+          UiEls.btnAa.Text = toggleText(Config.Trade.AutoAccept, "Auto-ACCEPT")
+          UiEls.btnAddItems.Text = toggleText(Config.Trade.AutoAddItems, "Auto-Items")
+          UiEls.btnDialog.Text = toggleText(Config.Trade.AutoConfirmDialog, "Dialog")
+          UiEls.btnProbe.Text = toggleText(Config.Discovery.ProbeInventoryRemotes, "Inventar-Probe")
+          UiEls.btnScanAuto.Text = toggleText(Config.Discovery.AutoScan, "Auto-Scan")
+          local rlines = {}
+          for _, rule in ipairs(REMOTE_CATEGORIES) do
+            local shown = 0
+            for _, r in ipairs(Discovery.remotes) do
+              if r.category == rule.cat and shown < 4 then
+                shown = shown + 1
+                rlines[#rlines + 1] = string.format("[%s] %s · %s (%s)", r.category, r.name,
+                  string.sub(tostring(r.path), 1, 90), tostring(r.className))
+              end
+            end
+          end
+          if #Discovery.probeLog > 0 then
+            rlines[#rlines + 1] = "-- Inventar-Probe --"
+            for i = math.max(1, #Discovery.probeLog - 5), #Discovery.probeLog do
+              rlines[#rlines + 1] = Discovery.probeLog[i]
+            end
+          end
+          local otherCount = 0
+          for _, r in ipairs(Discovery.remotes) do
+            if r.category == "sonstige" then otherCount = otherCount + 1 end
+          end
+          if otherCount > 0 then rlines[#rlines + 1] = string.format("... %d weitere Remotes (sonstige)", otherCount) end
+          UiEls.lblAutoRemotes.Text = #rlines > 0 and table.concat(rlines, "\n") or "(keine kategorisierten Remotes gefunden)"
+          local blines = {}
+          for _, b in ipairs(Discovery.buttons) do
+            if b.category ~= "sonstige" then
+              blines[#blines + 1] = string.format("[%s] %s · %s", b.category, tostring(b.text),
+                string.sub(tostring(b.path), 1, 90))
+              if #blines >= 18 then break end
+            end
+          end
+          UiEls.lblAutoButtons.Text = #blines > 0 and table.concat(blines, "\n") or "(keine klassifizierten Buttons sichtbar)"
+        end
+      end)
+    end
+
+    function Ui.appendLog(line)
+      UIState.logLines[#UIState.logLines + 1] = line
+      if #UIState.logLines > 140 then table.remove(UIState.logLines, 1) end
+      if UiEls.lblLog then UiEls.lblLog.Text = table.concat(UIState.logLines, "\n") end
+    end
+
+    function Ui.setConn(text, ok)
+      if not UIState.built then return end
+      pcall(function()
+        UiEls.connLabel.Text = tostring(text)
+        UiEls.connDot.BackgroundColor3 = ok and Colors.green or Colors.red
+      end)
+    end
+
+    function Ui.promptInventory(label, timeoutSec)
+      UIState.inventoryPrompt = label
+      pcall(function()
+        UiEls.lblInvPrompt.Text = "BENOETIGT: " .. tostring(label) .. " (max. " .. tostring(timeoutSec or 300) .. " s)"
+        selectTab("inventar")
+        Ui.refresh()
+      end)
+    end
+
+    function Ui.notify(text)
+      if UIState.built then pcall(function()
+        UiEls.lblPhase.Text = "Phase: " .. tostring(Runtime.lastPhase) .. " · " .. tostring(text)
+      end) end
+    end
+
+    Log.listeners[#Log.listeners + 1] = function(line) Ui.appendLog(line) end
+    Spy.onLine = function(line)
+      table.insert(UIState.spyLines, line)
+      if #UIState.spyLines > 300 then table.remove(UIState.spyLines, 1) end
+      local filter = UIState.spyFilter
+      if filter == "" or string.lower(line):find(filter, 1, true) then
+        if UiEls.lblSpy then
+          local current = UiEls.lblSpy.Text
+          if current == "(keine Aufzeichnungen)" then current = "" end
+          local newText = (current ~= "" and (current .. "\n") or "") .. line
+          local count = select(2, newText:gsub("\n", "\n")) + 1
+          if count > 90 then
+            local cut = newText:find("\n", 1, true)
+            if cut then newText = newText:sub(cut + 1) end
+          end
+          UiEls.lblSpy.Text = newText
+        end
+      end
+    end
+
+    UIState.built = true
+    selectTab("trade")
+    Ui.refresh()
+  end
+
+  ----------------------------------------------------------------------------
+  -- 14) START
+  ----------------------------------------------------------------------------
+  local function boot()
+    buildGui()
+    Chat.watch()
+    if Config.RemoteSpy.Enabled then
+      local okSpy = Spy.install()
+      if not okSpy then Log.add("RemoteSpy nicht aktiv: " .. tostring(Spy.lastError), "warn") end
+    end
+    AntiAFK.start()
+    AutoRejoin.start()
+
+    Log.add("BloxyCentral PS99 Bot v" .. Core.VERSION .. " gestartet", "info")
+    Log.add("Hinweis: Buchungen erfolgen ausschliesslich serverseitig nach 3-Wege-Abgleich (A/B/C).", "info")
+
+    spawnFn(function()
+      if type(Api.refreshToken) == "string" and Api.refreshToken ~= "" then
+        local ok, msg = Api.refresh()
+        if ok then
+          Log.add("Session wiederhergestellt (" .. tostring(Api.userId) .. ")", "info")
+          Ui.setConn("verbunden · " .. tostring(Api.email or Api.userId or ""), true)
+          pcall(function() Api.heartbeat("online", "idle") end)
+        else
+          Log.add("Gespeicherte Session ungueltig (" .. tostring(msg) .. ") – bitte im Tab Setup einloggen", "warn")
+          Ui.setConn("nicht angemeldet", false)
+        end
+      else
+        Log.add("Bitte im Tab Setup mit dem Bot-Account einloggen", "info")
+      end
+      Ui.refresh()
+    end)
+
+    Gems.read()
+    if Config.Discovery.AutoScan then
+      spawnFn(function()
+        sleepSec(2)
+        pcall(function() Gems.read() end)
+        Discovery.run()
+        while not Runtime.stop do
+          sleepSec(math.max(8, tonumber(Config.Discovery.ScanSeconds) or 25))
+          if not Runtime.stop then
+            pcall(function() Gems.read() end)
+            if Config.Discovery.AutoScan then Discovery.run() end
+            pcall(function() Ui.refresh() end)
+          end
+        end
+      end)
+    end
+
+    startJobLoop()
+  end
+
+  _G.BloxyCentralBot = {
+    Core = Core, Config = Config, Api = Api, Job = Job, Spy = Spy, Inventory = Inventory,
+    TradeAssist = TradeAssist, TradeCapture = TradeCapture, Scanner = Scanner, Chat = Chat,
+    AntiAFK = AntiAFK, AutoRejoin = AutoRejoin, Log = Log, Ui = Ui, Runtime = Runtime, Manual = Manual,
+    Virtual = Virtual, Discovery = Discovery, Gems = Gems, AutoPilot = AutoPilot,
+    ManualAbort = function() pcall(Job.manualAbort) end,
+    Stop = function() Runtime.stop = true; AntiAFK.stop(); AutoRejoin.running = false end
+  }
+
+  boot()
+  return _G.BloxyCentralBot
+end)()
